@@ -24,8 +24,8 @@ use std::time::Duration;
 
 use media_bridge::audio::AudioConfig;
 use media_bridge::ipc::Request;
-use media_bridge::platform::mock::MockConfig;
 use media_bridge::platform::Provider;
+use media_bridge::platform::mock::MockConfig;
 use media_bridge::service::{BridgeConfig, MediaBridge};
 use media_bridge::types::{LoopMode, PlaybackState, TransportCommand};
 use media_bridge::{Result, VERSION};
@@ -65,7 +65,7 @@ control 的动作
   --pcm                    额外输出原始 PCM（16kHz 单声道；配合 --fps 使用）
   --fps <帧率>              频谱出帧频率（默认 20）
   --device <名称>           Linux：显式指定采集源（默认取默认输出的 monitor）
-  --online / --no-online   在线歌词（LRCLIB）开关，默认开（需编译期 feature）
+  --online / --no-online   在线歌词和远端封面开关，默认开（需编译期 feature）
   --json                   以 JSON 输出（一次性的命令）
   --watch                  持续输出（now / status / spectrum；每 1s 或状态变化时刷新）
   --bars                   频谱用字符条绘制
@@ -75,7 +75,7 @@ control 的动作
 
 HTTP 选项（serve --http）
   --http <地址>            监听地址，如 127.0.0.1:8765（默认 127.0.0.1:8765）
-  --cors <'*'|off|来源列表> CORS 策略（默认 '*'：任意来源可读可控制；见文档的安全边界）
+  --cors <'*'|off|来源列表> CORS 策略（默认 off；非回环须设置 MB_HTTP_TOKEN）
 "#;
 
 #[derive(Debug, Default)]
@@ -107,7 +107,9 @@ impl Args {
         let mut a = Args::default();
         let mut it = argv.iter().peekable();
         while let Some(arg) = it.next() {
-            let take_value = |it: &mut std::iter::Peekable<std::slice::Iter<'_, String>>, name: &str| -> std::result::Result<String, String> {
+            let take_value = |it: &mut std::iter::Peekable<std::slice::Iter<'_, String>>,
+                              name: &str|
+             -> std::result::Result<String, String> {
                 match it.next() {
                     Some(v) if !v.starts_with("--") => Ok(v.clone()),
                     _ => Err(format!("{name} 需要一个取值")),
@@ -151,7 +153,10 @@ impl Args {
                 "--verbose" | "-v" => a.verbose = true,
                 "--http" => {
                     // `--http` 允许不带取值（用默认地址）
-                    let v = it.peek().filter(|v| !v.starts_with("--")).map(|v| v.to_string());
+                    let v = it
+                        .peek()
+                        .filter(|v| !v.starts_with("--"))
+                        .map(|v| v.to_string());
                     if v.is_some() {
                         it.next();
                     }
@@ -197,6 +202,7 @@ impl Args {
             mock,
             cache_dir: self.cache_dir.as_ref().map(std::path::PathBuf::from),
             lyrics_online: self.online.unwrap_or(true),
+            artwork_online: self.online.unwrap_or(true),
             // 开了 HTTP 就告诉服务层：封面除了本地路径之外还能用这个地址取
             // （沙箱页面 / 别的进程直接用，不用自己去读别人的缓存目录）
             artwork_http_path: self.http.as_ref().map(|_| "/v1/artwork".to_string()),
@@ -209,7 +215,7 @@ impl Args {
             cfg.idle_poll_interval_ms = ms.clamp(100, 120_000);
         }
         cfg.audio = AudioConfig {
-            enabled: !self.no_audio,
+            enabled: cfg!(feature = "audio") && !self.no_audio,
             fps: self.fps.unwrap_or(20).clamp(1, 120),
             pcm: self.pcm,
             device: self.device.clone(),
@@ -236,7 +242,14 @@ fn main() -> ExitCode {
         println!("media-bridge {VERSION}");
         println!("平台：{} {}", std::env::consts::OS, std::env::consts::ARCH);
         println!("协议版本：{}", media_bridge::ipc::PROTOCOL_VERSION);
-        println!("可用方法：{}", media_bridge::ipc::METHODS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "));
+        println!(
+            "可用方法：{}",
+            media_bridge::ipc::METHODS
+                .iter()
+                .map(|(n, _)| *n)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         let features: Vec<&str> = [
             ("http", cfg!(feature = "http")),
             ("audio", cfg!(feature = "audio")),
@@ -247,18 +260,31 @@ fn main() -> ExitCode {
         .filter(|(_, on)| *on)
         .map(|(n, _)| *n)
         .collect();
-        println!("编译期能力：{}", if features.is_empty() { "无".to_string() } else { features.join(", ") });
+        println!(
+            "编译期能力：{}",
+            if features.is_empty() {
+                "无".to_string()
+            } else {
+                features.join(", ")
+            }
+        );
         return ExitCode::SUCCESS;
     }
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("无法创建异步运行时：{e}");
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(args)) {
+    let result = runtime.block_on(run(args));
+    // Tokio stdin 的阻塞读可能仍在等宿主输入，信号退出不能无限等待它。
+    runtime.shutdown_timeout(Duration::from_millis(250));
+    match result {
         Ok(code) => code,
         Err(e) => {
             eprintln!("错误：{e}");
@@ -300,10 +326,10 @@ async fn cmd_serve(bridge: Arc<MediaBridge>, args: &Args) -> Result<ExitCode> {
     if let Some(addr) = &args.http {
         #[cfg(feature = "http")]
         {
-            let addr: std::net::SocketAddr = addr
-                .parse()
-                .map_err(|e| media_bridge::BridgeError::Protocol(format!("--http 地址不合法：{e}")))?;
-            let cors = media_bridge::ipc::http::Cors::parse(args.cors.as_deref().unwrap_or("*"));
+            let addr: std::net::SocketAddr = addr.parse().map_err(|e| {
+                media_bridge::BridgeError::Protocol(format!("--http 地址不合法：{e}"))
+            })?;
+            let cors = media_bridge::ipc::http::Cors::parse(args.cors.as_deref().unwrap_or("off"));
             if matches!(cors, media_bridge::ipc::http::Cors::Any) {
                 eprintln!(
                     "[media-bridge] CORS 允许任意来源：本机任意网页都能读取并控制系统播放。\
@@ -337,14 +363,16 @@ async fn cmd_serve(bridge: Arc<MediaBridge>, args: &Args) -> Result<ExitCode> {
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
     #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
     {
-        use tokio::signal::unix::{SignalKind, signal};
-        if let Ok(mut term) = signal(SignalKind::terminate()) {
-            let _ = term.recv().await;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = term.recv() => {},
         }
+        return;
     }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -391,7 +419,13 @@ async fn cmd_status(bridge: Arc<MediaBridge>, args: &Args) -> Result<ExitCode> {
     } else {
         println!("media-bridge {}（{} {}）", st.version, st.platform, st.arch);
         println!("会话后端：{}　缓存目录：{}", st.provider, st.cache_dir);
-        println!("轮询间隔：{}ms　订阅者：{}　已轮询：{} 次　运行：{}", st.poll_interval_ms, st.subscribers, st.polls, fmt_duration(st.uptime_ms));
+        println!(
+            "轮询间隔：{}ms　订阅者：{}　已轮询：{} 次　运行：{}",
+            st.poll_interval_ms,
+            st.subscribers,
+            st.polls,
+            fmt_duration(st.uptime_ms)
+        );
         for s in &st.sources {
             println!("  [{:?}] {} —— {}", s.state, s.name, s.hint);
         }
@@ -425,11 +459,17 @@ async fn cmd_spectrum(bridge: Arc<MediaBridge>, args: &Args) -> Result<ExitCode>
     tokio::time::sleep(Duration::from_millis(600)).await;
     let frame = bridge.spectrum();
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&frame).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&frame).unwrap_or_default()
+        );
     } else if args.bars {
         println!("{}", render_bars(&frame.bands, frame.peak));
     } else {
-        println!("采样率 {}Hz　峰值 {}　RMS {:.3}", frame.sample_rate, frame.peak, frame.rms);
+        println!(
+            "采样率 {}Hz　峰值 {}　RMS {:.3}",
+            frame.sample_rate, frame.peak, frame.rms
+        );
         println!("{:?}", frame.bands);
     }
     let st = bridge.audio_status();
@@ -444,25 +484,39 @@ async fn cmd_lyrics(bridge: Arc<MediaBridge>, args: &Args) -> Result<ExitCode> {
     let online = args.online.unwrap_or(false);
     let lyrics = bridge.refresh_lyrics(online).await;
     let Some(lyrics) = lyrics else {
-        eprintln!("没有找到歌词（本地 {}，在线 {}）",
-            "sidecar/缓存",
-            if online { "已查" } else { "未查（加 --online）" });
+        eprintln!(
+            "没有找到歌词（本地 sidecar/缓存，在线 {}）",
+            if online {
+                "已查"
+            } else {
+                "未查（加 --online）"
+            }
+        );
         return Ok(ExitCode::from(1));
     };
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&lyrics).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&lyrics).unwrap_or_default()
+        );
     } else {
-        println!("来源：{}　时间轴：{}　行数：{}　偏移：{}ms",
+        println!(
+            "来源：{}　时间轴：{}　行数：{}　偏移：{}ms",
             lyrics.source,
             if lyrics.synced { "有" } else { "无" },
             lyrics.lines.len(),
-            lyrics.offset_ms);
+            lyrics.offset_ms
+        );
         let now = bridge.snapshot();
         let pos = now.playback.position_ms as i64;
         let active = lyrics.active_index(pos);
         for (i, l) in lyrics.lines.iter().enumerate() {
             let mark = if Some(i) == active { "▶" } else { " " };
-            let t = if lyrics.synced { fmt_duration(l.t_ms.max(0) as u64) } else { "--:--".to_string() };
+            let t = if lyrics.synced {
+                fmt_duration(l.t_ms.max(0) as u64)
+            } else {
+                "--:--".to_string()
+            };
             println!("{mark} [{t}] {}", l.text);
         }
     }
@@ -473,6 +527,8 @@ async fn cmd_lyrics(bridge: Arc<MediaBridge>, args: &Args) -> Result<ExitCode> {
 async fn cmd_artwork(bridge: Arc<MediaBridge>, args: &Args) -> Result<ExitCode> {
     bridge.start();
     bridge.refresh().await?;
+    #[cfg(feature = "online")]
+    bridge.wait_for_artwork().await;
     let Some(art) = bridge.snapshot().track.and_then(|t| t.artwork) else {
         eprintln!("当前没有封面（播放器未提供，或还没轮询到）");
         return Ok(ExitCode::from(1));
@@ -490,10 +546,13 @@ async fn cmd_artwork(bridge: Arc<MediaBridge>, args: &Args) -> Result<ExitCode> 
                 println!("{}", serde_json::to_string_pretty(&art).unwrap_or_default());
             } else {
                 println!("MIME：{}　大小：{} 字节", art.mime, art.bytes);
-                println!("尺寸：{}", match (art.width, art.height) {
-                    (Some(w), Some(h)) => format!("{w}x{h}"),
-                    _ => "未知".to_string(),
-                });
+                println!(
+                    "尺寸：{}",
+                    match (art.width, art.height) {
+                        (Some(w), Some(h)) => format!("{w}x{h}"),
+                        _ => "未知".to_string(),
+                    }
+                );
                 println!("来源：{:?}　去重键：{}", art.origin, art.key);
                 if let Some(p) = &art.path {
                     println!("路径：{}", p.display());
@@ -529,7 +588,8 @@ fn analyze_wav(path: &str, args: &Args) -> Result<ExitCode> {
         samples.clone()
     } else {
         let mut down = media_bridge::audio::Downsampler::new(rate, analysis_rate);
-        let mut out = Vec::with_capacity(samples.len() * analysis_rate as usize / rate as usize + 8);
+        let mut out =
+            Vec::with_capacity(samples.len() * analysis_rate as usize / rate as usize + 8);
         down.push(&samples, &mut out);
         out
     };
@@ -541,7 +601,12 @@ fn analyze_wav(path: &str, args: &Args) -> Result<ExitCode> {
     while offset + n <= mono.len().min(n * 8) {
         let mut bands = [0u8; media_bridge::SPECTRUM_BANDS];
         let stats = analyzer.analyze(&mono[offset..offset + n], &mut bands);
-        let peak_band = bands.iter().enumerate().max_by_key(|(_, v)| *v).map(|(i, _)| i).unwrap_or(0);
+        let peak_band = bands
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, v)| *v)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
         frames.push((offset, peak_band, stats.rms, bands));
         offset += n;
     }
@@ -550,7 +615,10 @@ fn analyze_wav(path: &str, args: &Args) -> Result<ExitCode> {
     }
     let at_ms = |off: usize| (off as f64 / analysis_rate as f64 * 1000.0) as u64;
     for (i, (off, band, rms, _)) in frames.iter().enumerate() {
-        println!("  帧 {i}（偏移 {}ms）峰值段 {band}　RMS {rms:.4}", at_ms(*off));
+        println!(
+            "  帧 {i}（偏移 {}ms）峰值段 {band}　RMS {rms:.4}",
+            at_ms(*off)
+        );
     }
     let Some((_, band, _, bands)) = frames.last().cloned() else {
         eprintln!("样本不足一个窗口");
@@ -562,7 +630,10 @@ fn analyze_wav(path: &str, args: &Args) -> Result<ExitCode> {
             serde_json::json!({"peakBand": band, "bands": bands.to_vec(), "sampleRate": analysis_rate})
         );
     } else {
-        println!("{}", render_bars(&bands, bands.iter().copied().max().unwrap_or(0)));
+        println!(
+            "{}",
+            render_bars(&bands, bands.iter().copied().max().unwrap_or(0))
+        );
         println!("峰值段：{band}（bands={bands:?}）");
     }
     Ok(ExitCode::SUCCESS)
@@ -628,11 +699,11 @@ async fn cmd_capture(bridge: Arc<MediaBridge>, args: &Args) -> Result<ExitCode> 
         .clone()
         .unwrap_or_else(|| "media-bridge-capture.wav".to_string());
 
-    bridge.ensure_audio()?;
-    let mut pcm = bridge
-        .subscribe_pcm()
-        .ok_or_else(|| media_bridge::BridgeError::Protocol("PCM 通道未启用：本命令需要 --pcm".into()))?;
+    let mut pcm = bridge.subscribe_pcm().ok_or_else(|| {
+        media_bridge::BridgeError::Protocol("PCM 通道未启用：本命令需要 --pcm".into())
+    })?;
 
+    bridge.ensure_audio()?;
     let rate = media_bridge::audio::OUTPUT_RATE;
     let mut samples: Vec<f32> = Vec::new();
     let deadline = std::time::Instant::now() + Duration::from_secs_f64(seconds);
@@ -649,7 +720,12 @@ async fn cmd_capture(bridge: Arc<MediaBridge>, args: &Args) -> Result<ExitCode> 
     let rms = if samples.is_empty() {
         0.0
     } else {
-        (samples.iter().map(|s| (*s as f64) * (*s as f64)).sum::<f64>() / samples.len() as f64).sqrt()
+        (samples
+            .iter()
+            .map(|s| (*s as f64) * (*s as f64))
+            .sum::<f64>()
+            / samples.len() as f64)
+            .sqrt()
     };
 
     let wav = pcm_to_wav(&samples, rate);
@@ -661,7 +737,10 @@ async fn cmd_capture(bridge: Arc<MediaBridge>, args: &Args) -> Result<ExitCode> 
         wav.len(),
         rate
     );
-    println!("峰值 {peak:.4}　RMS {rms:.4}　采集状态：[{:?}] {}", status.state, status.hint);
+    println!(
+        "峰值 {peak:.4}　RMS {rms:.4}　采集状态：[{:?}] {}",
+        status.state, status.hint
+    );
     bridge.stop();
     Ok(ExitCode::SUCCESS)
 }
@@ -696,7 +775,8 @@ async fn cmd_diagnose(bridge: Arc<MediaBridge>, args: &Args) -> Result<ExitCode>
     if args.json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({ "diagnose": lines })).unwrap_or_default()
+            serde_json::to_string_pretty(&serde_json::json!({ "diagnose": lines }))
+                .unwrap_or_default()
         );
     } else {
         println!("== 平台自检 ==");
@@ -722,7 +802,10 @@ async fn cmd_control(bridge: Arc<MediaBridge>, args: &Args) -> Result<ExitCode> 
     bridge.refresh().await?;
     let report = bridge.control(cmd).await?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        );
     } else if report.outcome.applied {
         println!(
             "✓ {} 已生效{}",
@@ -737,7 +820,7 @@ async fn cmd_control(bridge: Arc<MediaBridge>, args: &Args) -> Result<ExitCode> 
         println!("{}", render_now(&report.now));
     } else {
         eprintln!(
-            "✗ {} 未生效：{}",
+            "✗ {} 未确认生效：{}",
             report.outcome.action,
             report.outcome.reason.as_deref().unwrap_or("未知原因")
         );
@@ -773,16 +856,23 @@ fn parse_control(sub: &[String]) -> Result<TransportCommand> {
                 .max(0) as u64,
         },
         "seek-by" => TransportCommand::SeekBy {
-            delta_ms: parse_time_ms(&need(arg1)?)
-                .ok_or_else(|| BridgeError::Protocol("seek-by 需要位移，如 +30s / -15s / 15000".into()))?,
+            delta_ms: parse_time_ms(&need(arg1)?).ok_or_else(|| {
+                BridgeError::Protocol("seek-by 需要位移，如 +30s / -15s / 15000".into())
+            })?,
         },
         "loop" => {
             let v = arg1.unwrap_or("cycle");
             match v {
                 "cycle" | "toggle" => TransportCommand::CycleLoop,
-                "off" | "none" => TransportCommand::SetLoop { mode: LoopMode::Off },
-                "track" | "one" => TransportCommand::SetLoop { mode: LoopMode::Track },
-                "playlist" | "all" => TransportCommand::SetLoop { mode: LoopMode::Playlist },
+                "off" | "none" => TransportCommand::SetLoop {
+                    mode: LoopMode::Off,
+                },
+                "track" | "one" => TransportCommand::SetLoop {
+                    mode: LoopMode::Track,
+                },
+                "playlist" | "all" => TransportCommand::SetLoop {
+                    mode: LoopMode::Playlist,
+                },
                 other => {
                     return Err(BridgeError::Protocol(format!(
                         "loop 取值应为 off/track/playlist/cycle，收到 {other:?}"
@@ -806,7 +896,9 @@ fn parse_control(sub: &[String]) -> Result<TransportCommand> {
                 .parse()
                 .map_err(|_| BridgeError::Protocol("volume 需要 0..1（或 0..100%）".into()))?;
             let v = if v > 1.0 { v / 100.0 } else { v };
-            TransportCommand::SetVolume { volume: v.clamp(0.0, 1.0) }
+            TransportCommand::SetVolume {
+                volume: v.clamp(0.0, 1.0),
+            }
         }
         "mute" => TransportCommand::SetMute {
             muted: match arg1.unwrap_or("on") {
@@ -849,7 +941,11 @@ fn parse_time_ms(s: &str) -> Option<i64> {
     if body.contains(':') {
         let parts: Vec<&str> = body.split(':').collect();
         let (h, m, sec) = match parts.len() {
-            2 => (0i64, parts[0].parse::<i64>().ok()?, parts[1].parse::<f64>().ok()?),
+            2 => (
+                0i64,
+                parts[0].parse::<i64>().ok()?,
+                parts[1].parse::<f64>().ok()?,
+            ),
             3 => (
                 parts[0].parse::<i64>().ok()?,
                 parts[1].parse::<i64>().ok()?,
@@ -895,7 +991,11 @@ fn render_now(now: &media_bridge::types::NowPlaying) -> String {
         PlaybackState::Stopped => "■",
         PlaybackState::Unknown => "?",
     };
-    let artist = if t.artist.is_empty() { "未知歌手" } else { &t.artist };
+    let artist = if t.artist.is_empty() {
+        "未知歌手"
+    } else {
+        &t.artist
+    };
     out.push_str(&format!("{icon} {} — {}\n", t.title, artist));
     let mut meta = Vec::new();
     if !t.album.is_empty() {
@@ -904,9 +1004,16 @@ fn render_now(now: &media_bridge::types::NowPlaying) -> String {
     meta.push(format!(
         "{} / {}",
         fmt_duration(now.playback.position_ms),
-        if now.playback.duration_ms > 0 { fmt_duration(now.playback.duration_ms) } else { "--:--".into() }
+        if now.playback.duration_ms > 0 {
+            fmt_duration(now.playback.duration_ms)
+        } else {
+            "--:--".into()
+        }
     ));
-    meta.push(render_progress(now.playback.position_ms, now.playback.duration_ms));
+    meta.push(render_progress(
+        now.playback.position_ms,
+        now.playback.duration_ms,
+    ));
     meta.push(format!("循环：{}", loop_label(now.playback.loop_mode)));
     if let Some(sh) = now.playback.shuffle {
         meta.push(format!("随机：{}", if sh { "开" } else { "关" }));
@@ -915,12 +1022,19 @@ fn render_now(now: &media_bridge::types::NowPlaying) -> String {
         meta.push(format!("速率：{:.2}x", now.playback.rate));
     }
     out.push_str(&format!("  {}\n", meta.join("　")));
-    let app = t.source.app_name.clone().unwrap_or_else(|| t.source.provider.clone());
+    let app = t
+        .source
+        .app_name
+        .clone()
+        .unwrap_or_else(|| t.source.provider.clone());
     out.push_str(&format!("  来源：{app}（{}）\n", t.source.provider));
     match &t.artwork {
         Some(a) => out.push_str(&format!(
             "  封面：{} {} {} {}\n",
-            a.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "<未落盘>".into()),
+            a.path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<未落盘>".into()),
             a.mime,
             match (a.width, a.height) {
                 (Some(w), Some(h)) => format!("{w}x{h}"),
@@ -940,9 +1054,17 @@ fn render_now(now: &media_bridge::types::NowPlaying) -> String {
             out.push_str(&format!(
                 "  歌词：{}（{}，{} 行）当前行：{}\n",
                 l.source,
-                if l.synced { "带时间轴" } else { "无时间轴" },
+                if l.synced {
+                    "带时间轴"
+                } else {
+                    "无时间轴"
+                },
                 l.lines.len(),
-                if current.is_empty() { "—" } else { current.as_str() }
+                if current.is_empty() {
+                    "—"
+                } else {
+                    current.as_str()
+                }
             ));
         }
         None => out.push_str("  歌词：（无）\n"),
@@ -968,7 +1090,14 @@ fn render_now(now: &media_bridge::types::NowPlaying) -> String {
             list.push(name);
         }
     }
-    out.push_str(&format!("  能力：{}", if list.is_empty() { "（无）".to_string() } else { list.join(" ") }));
+    out.push_str(&format!(
+        "  能力：{}",
+        if list.is_empty() {
+            "（无）".to_string()
+        } else {
+            list.join(" ")
+        }
+    ));
     out
 }
 
@@ -1044,7 +1173,9 @@ mod tests {
         assert_eq!(c(&["next"]).unwrap(), TransportCommand::Next);
         assert_eq!(
             c(&["seek", "1:30"]).unwrap(),
-            TransportCommand::Seek { position_ms: 90_000 }
+            TransportCommand::Seek {
+                position_ms: 90_000
+            }
         );
         assert_eq!(
             c(&["seek-by", "-20s"]).unwrap(),
@@ -1052,7 +1183,9 @@ mod tests {
         );
         assert_eq!(
             c(&["loop", "track"]).unwrap(),
-            TransportCommand::SetLoop { mode: LoopMode::Track }
+            TransportCommand::SetLoop {
+                mode: LoopMode::Track
+            }
         );
         assert_eq!(c(&["loop"]).unwrap(), TransportCommand::CycleLoop);
         assert_eq!(
@@ -1063,8 +1196,14 @@ mod tests {
             c(&["volume", "50%"]).unwrap(),
             TransportCommand::SetVolume { volume: 0.5 }
         );
-        assert_eq!(c(&["mute", "off"]).unwrap(), TransportCommand::SetMute { muted: false });
-        assert_eq!(c(&["rate", "1.25"]).unwrap(), TransportCommand::SetRate { rate: 1.25 });
+        assert_eq!(
+            c(&["mute", "off"]).unwrap(),
+            TransportCommand::SetMute { muted: false }
+        );
+        assert_eq!(
+            c(&["rate", "1.25"]).unwrap(),
+            TransportCommand::SetRate { rate: 1.25 }
+        );
         assert!(c(&["fly"]).is_err());
         assert!(c(&[]).is_err());
         assert!(c(&["seek"]).is_err(), "seek 缺参数应报错");
@@ -1078,7 +1217,11 @@ mod tests {
             .collect();
         let a = Args::parse(&argv).unwrap();
         assert_eq!(a.command, "serve");
-        assert_eq!(a.http.as_deref(), Some("127.0.0.1:8765"), "--http 不带取值应用默认地址");
+        assert_eq!(
+            a.http.as_deref(),
+            Some("127.0.0.1:8765"),
+            "--http 不带取值应用默认地址"
+        );
         assert_eq!(a.provider.as_deref(), Some("mock"));
         assert!(a.json);
 
@@ -1092,7 +1235,10 @@ mod tests {
         assert_eq!(a2.http.as_deref(), Some("0.0.0.0:9000"));
 
         assert!(Args::parse(&["--nope".to_string()]).is_err());
-        assert!(Args::parse(&["--poll-ms".to_string()]).is_err(), "缺取值应报错");
+        assert!(
+            Args::parse(&["--poll-ms".to_string()]).is_err(),
+            "缺取值应报错"
+        );
     }
 
     #[test]

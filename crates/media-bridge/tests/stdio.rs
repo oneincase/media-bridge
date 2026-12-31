@@ -148,14 +148,16 @@ impl Host {
 
     fn shutdown(mut self) {
         drop(self.stdin);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_millis(1500);
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50))
+                }
                 Ok(None) => {
                     let _ = self.child.kill();
-                    panic!("stdin 关闭后子进程没有自行退出（5s）");
+                    panic!("stdin 关闭后子进程没有自行退出（1.5s）");
                 }
                 Err(e) => panic!("try_wait 失败：{e}"),
             }
@@ -170,7 +172,10 @@ fn stdio_session_covers_the_host_contract() {
     // 1) hello：协议版本 + 方法清单（宿主接进来的第一件事）
     let hello = host.call_ok(1, "hello", json!({}));
     assert_eq!(hello["protocol"], 1);
-    assert!(hello["methods"].as_array().unwrap().len() >= 10, "方法清单应完整");
+    assert!(
+        hello["methods"].as_array().unwrap().len() >= 10,
+        "方法清单应完整"
+    );
     assert_eq!(hello["provider"], "mock");
 
     // 2) now：拿到曲目 + 封面已落盘 + 能力位
@@ -198,7 +203,13 @@ fn stdio_session_covers_the_host_contract() {
 
     // 4) 订阅 + 事件：next 之后应该收到 track 事件（换曲）
     let sub = host.call_ok(5, "subscribe", json!({"events": ["track", "playback"]}));
-    assert!(sub["events"].as_array().unwrap().iter().any(|e| e == "track"));
+    assert!(
+        sub["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == "track")
+    );
     host.call_ok(6, "control", json!({"action": "next"}));
     let ev = host.wait_event("track", Duration::from_secs(5));
     assert_eq!(ev["event"], "track");
@@ -229,7 +240,9 @@ fn stdio_session_covers_the_host_contract() {
 #[test]
 fn stdio_rejects_garbage_lines_without_dying() {
     let mut host = Host::start();
-    host.stdin.write_all(b"not-json-at-all\n".as_ref()).expect("写");
+    host.stdin
+        .write_all(b"not-json-at-all\n".as_ref())
+        .expect("写");
     host.stdin.flush().expect("flush");
     let err = host.next_line(Duration::from_secs(5));
     assert_eq!(err["ok"], false);
@@ -250,4 +263,19 @@ fn stdio_spectrum_keeps_the_64_band_shape_without_audio() {
     assert!(bands.iter().all(|b| b.as_u64() == Some(0)));
     assert_eq!(frame["sampleRate"], 16000);
     host.shutdown();
+}
+
+#[test]
+fn eof_flushes_the_last_rpc_reply() {
+    let mut host = Host::start();
+    host.send(json!({"id":99,"method":"hello"}));
+    drop(host.stdin);
+    let status = host.child.wait().unwrap();
+    assert!(status.success());
+    let lines: Vec<Value> = host
+        .lines
+        .iter()
+        .map(|line| serde_json::from_str(&line).unwrap())
+        .collect();
+    assert!(lines.iter().any(|v| v["id"] == 99 && v["ok"] == true));
 }

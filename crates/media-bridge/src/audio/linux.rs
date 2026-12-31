@@ -58,7 +58,10 @@ pub(crate) fn start(shared: Arc<CaptureShared>) -> Result<()> {
     let generation = Arc::new(AtomicU64::new(0));
 
     spawn_capture(&shared, &plan, &child_slot, &generation)?;
-    shared.set_state(SourceState::Preparing, format!("{}（等待确认有音频数据）", plan.hint));
+    shared.set_state(
+        SourceState::Preparing,
+        format!("{}（等待确认有音频数据）", plan.hint),
+    );
 
     // 收尾：杀掉当前采集进程（读线程看到代数已变，安静退出；watcher 随 stopping 退出）
     {
@@ -217,11 +220,11 @@ fn read_loop(
 
 /// 杀掉槽位里的采集进程（有就杀，没有就什么都不做）。
 fn kill_slot(slot: &ChildSlot) {
-    if let Ok(mut guard) = slot.lock() {
-        if let Some(mut child) = guard.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+    if let Ok(mut guard) = slot.lock()
+        && let Some(mut child) = guard.take()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -397,7 +400,9 @@ mod tests {
             Ok(plan) => {
                 let joined = format!("{} {}", plan.program, plan.args.join(" "));
                 assert!(
-                    joined.contains("16000") || joined.contains("--rate=16000") || joined.contains("-ar 16000"),
+                    joined.contains("16000")
+                        || joined.contains("--rate=16000")
+                        || joined.contains("-ar 16000"),
                     "必须请求 16kHz：{joined}"
                 );
                 assert!(joined.contains("1"), "必须请求单声道：{joined}");
@@ -411,7 +416,10 @@ mod tests {
     fn explicit_device_overrides_default_monitor() {
         if let Ok(plan) = plan_capture(Some("my-monitor")) {
             let joined = plan.args.join(" ");
-            assert!(joined.contains("my-monitor"), "应使用用户指定的源：{joined}");
+            assert!(
+                joined.contains("my-monitor"),
+                "应使用用户指定的源：{joined}"
+            );
             assert!(!joined.contains("@DEFAULT_MONITOR@"));
         }
     }

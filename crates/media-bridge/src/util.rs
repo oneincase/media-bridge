@@ -91,7 +91,11 @@ pub fn normalize_mime(raw: &str) -> Option<String> {
         return None;
     }
     // `image/jpg` 是非标准写法，统一成 `image/jpeg`
-    Some(if m == "image/jpg" { "image/jpeg".to_string() } else { m })
+    Some(if m == "image/jpg" {
+        "image/jpeg".to_string()
+    } else {
+        m
+    })
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -174,7 +178,9 @@ pub fn uuid_v4_ish() -> String {
     let stack_marker = 0u8;
     let mix = nanos
         ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ COUNTER
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(0xBF58_476D_1CE4_E5B9)
         ^ (&stack_marker as *const u8 as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
 
     // 再混两轮，让低位也有分布（相邻调用只有计数器不同）
@@ -193,7 +199,14 @@ pub fn uuid_v4_ish() -> String {
         _ => '9',
     };
     let s: String = chars.into_iter().collect();
-    format!("{}-{}-{}-{}-{}", &s[0..8], &s[8..12], &s[12..16], &s[16..20], &s[20..32])
+    format!(
+        "{}-{}-{}-{}-{}",
+        &s[0..8],
+        &s[8..12],
+        &s[12..16],
+        &s[16..20],
+        &s[20..32]
+    )
 }
 
 /// 清洗成安全的文件名片段（歌词缓存用）。
@@ -328,23 +341,26 @@ mod tests {
 
     #[test]
     fn sniff_picks_real_type_over_claim() {
-        assert_eq!(sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(
+            sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some("image/jpeg")
+        );
         assert_eq!(
             sniff_image_mime(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
             Some("image/png")
         );
         assert_eq!(sniff_image_mime(b"GIF89a..."), Some("image/gif"));
-        assert_eq!(
-            sniff_image_mime(b"RIFF____WEBPVP8 "),
-            Some("image/webp")
-        );
+        assert_eq!(sniff_image_mime(b"RIFF____WEBPVP8 "), Some("image/webp"));
         assert_eq!(sniff_image_mime(b"not an image"), None);
     }
 
     #[test]
     fn normalize_mime_cleans_up_player_values() {
         assert_eq!(normalize_mime("image/jpg"), Some("image/jpeg".into()));
-        assert_eq!(normalize_mime("  IMAGE/PNG ; charset=x"), Some("image/png".into()));
+        assert_eq!(
+            normalize_mime("  IMAGE/PNG ; charset=x"),
+            Some("image/png".into())
+        );
         assert_eq!(normalize_mime(""), None);
         assert_eq!(normalize_mime("jpeg"), None);
     }

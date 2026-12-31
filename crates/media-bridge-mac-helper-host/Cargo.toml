@@ -1,0 +1,14 @@
+# 仅供主程序的 build.rs 使用。与目标平台的独立动态库共用源码，
+# 但产物名称独立，避免 Cargo 的 host / target 两次编译写入同一文件。
+[package]
+name = "media-bridge-mac-helper-host"
+edition = "2024"
+publish = false
+
+[lib]
+path = "../media-bridge-mac-helper/src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+serde_json = "1"
+block2 = "0.6"

@@ -64,7 +64,10 @@ enum Job {
     /// 常常正跑在 tokio 运行时线程上，那里 `Receiver::blocking_recv()` 会**直接 panic**
     /// （`Cannot block the current thread from within a runtime`）—— 真机 Windows 实测踩到。
     SnapshotBlocking(std::sync::mpsc::Sender<Result<RawNowPlaying>>),
-    Control(TransportCommand, tokio::sync::oneshot::Sender<Result<ControlOutcome>>),
+    Control(
+        TransportCommand,
+        tokio::sync::oneshot::Sender<Result<ControlOutcome>>,
+    ),
 }
 
 impl WindowsSession {
@@ -99,7 +102,10 @@ impl WindowsSession {
         match self.sync_snapshot() {
             Ok(snap) if snap.has_media() => {
                 if let Some(t) = &snap.now.track {
-                    out.push(format!("当前曲目：{} — {}（{}）", t.artist, t.title, t.album));
+                    out.push(format!(
+                        "当前曲目：{} — {}（{}）",
+                        t.artist, t.title, t.album
+                    ));
                 }
                 out.push(format!(
                     "播放态：{:?}，位置 {:.1}s / {:.1}s，循环 {:?}",
@@ -141,7 +147,8 @@ impl WindowsSession {
             .tx
             .send(Job::Snapshot(tx))
             .map_err(|_| BridgeError::other("GSMTC 工作线程已退出"))?;
-        rx.await.map_err(|_| BridgeError::other("GSMTC 工作线程未回执"))?
+        rx.await
+            .map_err(|_| BridgeError::other("GSMTC 工作线程未回执"))?
     }
 
     pub async fn control(&self, cmd: TransportCommand) -> Result<ControlOutcome> {
@@ -150,7 +157,8 @@ impl WindowsSession {
             .tx
             .send(Job::Control(cmd, tx))
             .map_err(|_| BridgeError::other("GSMTC 工作线程已退出"))?;
-        rx.await.map_err(|_| BridgeError::other("GSMTC 工作线程未回执"))?
+        rx.await
+            .map_err(|_| BridgeError::other("GSMTC 工作线程未回执"))?
     }
 }
 
@@ -213,7 +221,9 @@ fn ensure_manager<'a>(
             .and_then(|op| op.join())
         {
             Ok(m) => {
-                inner.ready.store(true, std::sync::atomic::Ordering::Relaxed);
+                inner
+                    .ready
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 *slot = Some(m);
             }
             Err(e) => {
@@ -301,13 +311,28 @@ fn snapshot_with(
     let props = session
         .TryGetMediaPropertiesAsync()
         .and_then(|op| op.join())
-        .map_err(|e| BridgeError::other(format!("读取媒体属性失败：{}", truncate(&e.to_string(), 160))))?;
+        .map_err(|e| {
+            BridgeError::other(format!(
+                "读取媒体属性失败：{}",
+                truncate(&e.to_string(), 160)
+            ))
+        })?;
 
     let title = props.Title().map(|s| s.to_string()).unwrap_or_default();
     let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
-    let album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
-    let album_artist = props.AlbumArtist().map(|s| s.to_string()).unwrap_or_default();
-    let track_number = props.TrackNumber().ok().filter(|n| *n > 0).map(|n| n as u32);
+    let album = props
+        .AlbumTitle()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let album_artist = props
+        .AlbumArtist()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let track_number = props
+        .TrackNumber()
+        .ok()
+        .filter(|n| *n > 0)
+        .map(|n| n as u32);
     let genre = props
         .Genres()
         .ok()
@@ -321,7 +346,11 @@ fn snapshot_with(
             let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0);
             let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0);
             let pos = tl.Position().map(|t| t.Duration).unwrap_or(0);
-            let dur = if end > start { ((end - start) / 10_000) as u64 } else { 0 };
+            let dur = if end > start {
+                ((end - start) / 10_000) as u64
+            } else {
+                0
+            };
             (((pos.max(0) / 10_000) as u64), dur, PositionSource::Polled)
         }
         Err(_) => (0, 0, PositionSource::Unavailable),
@@ -431,7 +460,8 @@ fn snapshot_with(
                     });
                 }
                 None => {
-                    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    static LOGGED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
                     if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                         eprintln!(
                             "[windows] 播放器提供了 GSMTC 缩略图，但读取失败（只提示一次；这是中间件侧的问题）"
@@ -466,7 +496,9 @@ fn friendly_app_name(aumid: &str) -> String {
     }
 }
 
-fn read_thumbnail(thumb: &windows::Storage::Streams::IRandomAccessStreamReference) -> Option<(Vec<u8>, Option<String>)> {
+fn read_thumbnail(
+    thumb: &windows::Storage::Streams::IRandomAccessStreamReference,
+) -> Option<(Vec<u8>, Option<String>)> {
     let stream = thumb.OpenReadAsync().ok()?.join().ok()?;
     let size = stream.Size().ok()?;
     if size == 0 || size > MAX_THUMBNAIL_BYTES {
@@ -491,16 +523,25 @@ fn control_with(
     let name = cmd.name();
 
     // GSMTC 的每个 Try* 都返回「请求是否被接受」的 bool —— 这比「发出去了」诚实得多
-    let finish = |res: windows::core::Result<windows_future::IAsyncOperation<bool>>| -> ControlOutcome {
-        match res {
-            Ok(op) => match op.join() {
-                Ok(true) => ControlOutcome::ok(name),
-                Ok(false) => ControlOutcome::rejected(name, "播放器拒绝了该请求（Try*Async 返回 false）"),
-                Err(e) => ControlOutcome::rejected(name, format!("请求失败：{}", truncate(&e.to_string(), 120))),
-            },
-            Err(e) => ControlOutcome::rejected(name, format!("调用失败：{}", truncate(&e.to_string(), 120))),
-        }
-    };
+    let finish =
+        |res: windows::core::Result<windows_future::IAsyncOperation<bool>>| -> ControlOutcome {
+            match res {
+                Ok(op) => match op.join() {
+                    Ok(true) => ControlOutcome::ok(name),
+                    Ok(false) => {
+                        ControlOutcome::rejected(name, "播放器拒绝了该请求（Try*Async 返回 false）")
+                    }
+                    Err(e) => ControlOutcome::rejected(
+                        name,
+                        format!("请求失败：{}", truncate(&e.to_string(), 120)),
+                    ),
+                },
+                Err(e) => ControlOutcome::rejected(
+                    name,
+                    format!("调用失败：{}", truncate(&e.to_string(), 120)),
+                ),
+            }
+        };
 
     match cmd {
         TransportCommand::Play => Ok(finish(session.TryPlayAsync())),
@@ -552,6 +593,7 @@ fn control_with(
             let out = finish(session.TryChangeAutoRepeatModeAsync(target));
             Ok(ControlOutcome {
                 action: name.to_string(),
+                accepted: out.accepted,
                 applied: out.applied,
                 reason: out.reason,
                 effective: Some(format!("loop={next:?}")),
@@ -568,6 +610,7 @@ fn control_with(
             let out = finish(session.TryChangeShuffleActiveAsync(!cur));
             Ok(ControlOutcome {
                 action: name.to_string(),
+                accepted: out.accepted,
                 applied: out.applied,
                 reason: out.reason,
                 effective: Some(format!("shuffle={}", !cur)),
@@ -578,10 +621,9 @@ fn control_with(
             name,
             "GSMTC 没有音量接口；系统音量请走 WASAPI 端点音量，per-app 音量请走音频会话 API（本中间件不代劳，避免改了不是用户期望的音量）",
         )),
-        TransportCommand::SetMute { .. } => Ok(ControlOutcome::rejected(
-            name,
-            "GSMTC 没有静音接口（同上）",
-        )),
+        TransportCommand::SetMute { .. } => {
+            Ok(ControlOutcome::rejected(name, "GSMTC 没有静音接口（同上）"))
+        }
     }
 }
 
@@ -601,7 +643,9 @@ fn auto_repeat_to_loop(mode: MediaPlaybackAutoRepeatMode) -> LoopMode {
 }
 
 /// 遍历 WinRT 的 `IVectorView`（`windows` crate 不直接给迭代器）。
-fn iter_vector<T: windows::core::RuntimeType + Clone>(v: &windows_collections::IVectorView<T>) -> Vec<T> {
+fn iter_vector<T: windows::core::RuntimeType + Clone>(
+    v: &windows_collections::IVectorView<T>,
+) -> Vec<T> {
     let mut out = Vec::new();
     let size = v.Size().unwrap_or(0);
     for i in 0..size {
@@ -625,7 +669,11 @@ mod tests {
         );
         assert_eq!(friendly_app_name("chrome.exe"), "chrome");
         assert_eq!(friendly_app_name("Music.EXE"), "Music", "大写后缀也要认");
-        assert_eq!(friendly_app_name("foo.bar.exe"), "bar", "先剥 .exe 再取最后一段");
+        assert_eq!(
+            friendly_app_name("foo.bar.exe"),
+            "bar",
+            "先剥 .exe 再取最后一段"
+        );
         assert_eq!(friendly_app_name(""), "");
         assert_eq!(
             friendly_app_name("Microsoft.WindowsMediaPlayer"),
@@ -635,9 +683,21 @@ mod tests {
 
     #[test]
     fn repeat_mode_maps_to_unified_loop_mode() {
-        assert_eq!(auto_repeat_to_loop(MediaPlaybackAutoRepeatMode::None), LoopMode::Off);
-        assert_eq!(auto_repeat_to_loop(MediaPlaybackAutoRepeatMode::Track), LoopMode::Track);
-        assert_eq!(auto_repeat_to_loop(MediaPlaybackAutoRepeatMode::List), LoopMode::Playlist);
-        assert_eq!(auto_repeat_to_loop(MediaPlaybackAutoRepeatMode(9)), LoopMode::Unknown);
+        assert_eq!(
+            auto_repeat_to_loop(MediaPlaybackAutoRepeatMode::None),
+            LoopMode::Off
+        );
+        assert_eq!(
+            auto_repeat_to_loop(MediaPlaybackAutoRepeatMode::Track),
+            LoopMode::Track
+        );
+        assert_eq!(
+            auto_repeat_to_loop(MediaPlaybackAutoRepeatMode::List),
+            LoopMode::Playlist
+        );
+        assert_eq!(
+            auto_repeat_to_loop(MediaPlaybackAutoRepeatMode(9)),
+            LoopMode::Unknown
+        );
     }
 }

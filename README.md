@@ -35,12 +35,12 @@ Rust 实现，无运行时依赖（不需要 `playerctl`、`media-control`、虚
 
 **为什么反向控制要「能力位 + 回执」**：不同播放器支持的操作差别很大（有的不能 seek、有的不能设循环），
 所以每条命令执行前先看播放器自报的能力位（置灰按钮的依据），执行后回读校验并给出
-`applied` / `reason` / `effective`——「发出去」和「生效了」是两件事，中间件不说含糊话。
+`accepted` / `applied` / `reason` / `effective`——「发出去」和「生效了」是两件事，中间件不说含糊话。
 
 ## 快速开始
 
 ```bash
-# 编译（默认含 HTTP 与音频采集）
+# 需要 Rust 1.89 或更新版本，默认含 HTTP 与音频采集
 cargo build --release
 # 想要内嵌标签 + 在线歌词：cargo build --release --features embedded,online
 
@@ -110,13 +110,18 @@ const r = await call('control', { action: 'next' });   // → { outcome, now }
 
 ### 2. 本地 HTTP（浏览器 / 沙箱页面 / 多消费者）
 
+默认仅供本机原生客户端使用。浏览器接入请将示例来源替换成页面的实际来源（含协议和非默认端口）。
+非回环监听必须设置环境变量 `MB_HTTP_TOKEN`，具体接入方式见 [协议说明](docs/PROTOCOL.md)。
+
 ```bash
-media-bridge serve --http 127.0.0.1:8765
+media-bridge serve --http 127.0.0.1:8765 --cors https://app.example.com
 ```
 
 ```js
 const now = await (await fetch('http://127.0.0.1:8765/v1/now')).json();
-document.querySelector('#cover').src = 'http://127.0.0.1:8765/v1/artwork';
+const cover = document.querySelector('#cover');
+cover.crossOrigin = 'anonymous';
+if (now.track?.artwork?.httpPath) cover.src = 'http://127.0.0.1:8765' + now.track.artwork.httpPath;
 
 // 事件流（SSE）；要频谱就加 events=spectrum&spectrumMs=100
 const es = new EventSource('http://127.0.0.1:8765/v1/events?events=track,playback');
@@ -147,7 +152,7 @@ println!("{} - {}", now.track.as_ref().unwrap().title, now.track.as_ref().unwrap
 
 // 第 2 期：发命令 + 拿到执行后的状态
 let report = bridge.control(TransportCommand::Next).await?;
-assert!(report.outcome.applied);
+if !report.outcome.applied { eprintln!("{:?}", report.outcome.reason); }
 
 // 频谱（第一次调用会触发权限申请，所以是按需的）
 bridge.ensure_audio()?;
@@ -224,11 +229,9 @@ bundle id 是 `com.apple.*`）加载并代读 —— MediaRemote 的调用发生
   走直连时也会明确写出来。
 - 代价：每次读取多一次 perl 进程启动（实测单次往返约 30ms，1s 轮询下可忽略）。
 - 发布产物仍然是**单文件**（helper 已嵌进去），消费方不用多下载东西。
-- 自行构建直接 `cargo build --release` 即可：helper 已声明为本 crate 的
-  macOS build-dependency，cargo 会自动先构建它、build.rs 再嵌入（此前需要
-  手工先 `-p media-bridge-mac-helper`，漏了会静默退回直连）。交叉编译时
-  helper 按 HOST 架构产出，TARGET ≠ HOST 时请用 `MB_MAC_HELPER_DYLIB`
-  显式指定目标架构的预建产物。
+- macOS 本机构建直接运行 `cargo build --release`。构建依赖使用独立的产物名，
+  与工作区中的 helper 共用源码。交叉编译时用 `MB_MAC_HELPER_DYLIB` 指定目标架构的动态库，
+  详见[构建说明](docs/BUILD.md#5b-macos-helper-的构建与嵌入)。
 
 **刻意不提供的功能**（宁可明确报「不支持」，也不给一个猜的语义）：
 

@@ -88,7 +88,11 @@ impl LinuxSession {
                 out.push("发现 0 个 MPRIS 播放器（播放任意音乐后重试）".to_string());
             }
             Ok(names) => {
-                out.push(format!("发现 {} 个 MPRIS 播放器：{}", names.len(), names.join(", ")));
+                out.push(format!(
+                    "发现 {} 个 MPRIS 播放器：{}",
+                    names.len(),
+                    names.join(", ")
+                ));
             }
             Err(e) => out.push(format!("枚举播放器失败：{e}")),
         }
@@ -100,9 +104,9 @@ impl LinuxSession {
             .inner
             .conn
             .get_or_try_init(|| async {
-                Connection::session().await.map_err(|e| {
-                    BridgeError::unavailable(format!("连接 D-Bus 会话总线失败：{e}"))
-                })
+                Connection::session()
+                    .await
+                    .map_err(|e| BridgeError::unavailable(format!("连接 D-Bus 会话总线失败：{e}")))
             })
             .await?;
         Ok(conn.clone())
@@ -122,7 +126,9 @@ impl LinuxSession {
 
         let names = list_players(&conn).await?;
         if names.is_empty() {
-            self.set_error(Some("没有发现 MPRIS 播放器（启动任意音乐播放器后重试）".into()));
+            self.set_error(Some(
+                "没有发现 MPRIS 播放器（启动任意音乐播放器后重试）".into(),
+            ));
             return Err(BridgeError::NoMedia);
         }
         let mut best: Option<(i32, String, Proxy<'static>)> = None;
@@ -139,8 +145,7 @@ impl LinuxSession {
                 .get_property::<HashMap<String, OwnedValue>>("Metadata")
                 .await
                 .map(|m| {
-                    m.keys().any(|k| k == "xesam:title")
-                        || m.keys().any(|k| k == "xesam:artist")
+                    m.keys().any(|k| k == "xesam:title") || m.keys().any(|k| k == "xesam:artist")
                 })
                 .unwrap_or(false);
             let score = if playing {
@@ -165,9 +170,14 @@ impl LinuxSession {
     }
 
     async fn player_proxy(&self, conn: &Connection, bus: &str) -> Result<Proxy<'static>> {
-        Proxy::new(conn, bus.to_string(), MPRIS_PATH.to_string(), PLAYER_IFACE.to_string())
-            .await
-            .map_err(|e| BridgeError::other(format!("创建 MPRIS 代理失败：{e}")))
+        Proxy::new(
+            conn,
+            bus.to_string(),
+            MPRIS_PATH.to_string(),
+            PLAYER_IFACE.to_string(),
+        )
+        .await
+        .map_err(|e| BridgeError::other(format!("创建 MPRIS 代理失败：{e}")))
     }
 
     fn set_error(&self, msg: Option<String>) {
@@ -192,19 +202,23 @@ impl LinuxSession {
             .get_property::<String>("PlaybackStatus")
             .await
             .unwrap_or_else(|_| "Stopped".to_string());
-        let meta: HashMap<String, OwnedValue> = proxy
-            .get_property("Metadata")
-            .await
-            .unwrap_or_default();
+        let meta: HashMap<String, OwnedValue> =
+            proxy.get_property("Metadata").await.unwrap_or_default();
 
         // 元数据字段（MPRIS 用 xesam: 前缀；mpris: 前缀的键另有含义）
-        let title = meta.get("xesam:title").and_then(as_string).unwrap_or_default();
+        let title = meta
+            .get("xesam:title")
+            .and_then(as_string)
+            .unwrap_or_default();
         let artist = meta
             .get("xesam:artist")
             .map(as_strings)
             .map(|v| v.join(" / "))
             .unwrap_or_default();
-        let album = meta.get("xesam:album").and_then(as_string).unwrap_or_default();
+        let album = meta
+            .get("xesam:album")
+            .and_then(as_string)
+            .unwrap_or_default();
         let album_artist = meta
             .get("xesam:albumArtist")
             .map(as_strings)
@@ -215,10 +229,16 @@ impl LinuxSession {
             .map(as_strings)
             .map(|v| v.join(" / "))
             .unwrap_or_default();
-        let track_number = meta.get("xesam:trackNumber").and_then(as_i64).map(|v| v as u32);
+        let track_number = meta
+            .get("xesam:trackNumber")
+            .and_then(as_i64)
+            .map(|v| v as u32);
         let length_us = meta.get("mpris:length").and_then(as_i64).unwrap_or(0);
         let duration_ms = (length_us.max(0) as u64) / 1000;
-        let track_id = meta.get("mpris:trackid").and_then(as_string).unwrap_or_default();
+        let track_id = meta
+            .get("mpris:trackid")
+            .and_then(as_string)
+            .unwrap_or_default();
         let art_url = meta.get("mpris:artUrl").and_then(as_string);
         let file_url = meta.get("xesam:url").and_then(as_string);
 
@@ -310,26 +330,22 @@ impl LinuxSession {
         if let Some(url) = art_url {
             if let Some(path) = url.strip_prefix("file://") {
                 let path = std::path::PathBuf::from(percent_decode(path));
-                match std::fs::read(&path) {
-                    Ok(bytes) => {
-                        raw.artwork_raw = Some(RawArtwork {
-                            key: raw.now.track.as_ref().map(|t| t.id.clone()).unwrap_or_default(),
-                            mime_hint: None,
-                            bytes,
-                            origin: ArtworkOrigin::Player,
-                            source_url: Some(url),
-                        });
-                    }
-                    Err(e) => {
-                        // 读不到就把地址留着，让消费端/服务层自行决定
-                        if let Some(t) = raw.now.track.as_mut() {
-                            t.source.url = Some(url.clone());
-                        }
-                        let _ = e;
-                    }
+                if let Ok(bytes) = crate::artwork::read_local_cover(&path) {
+                    raw.artwork_raw = Some(RawArtwork {
+                        key: raw
+                            .now
+                            .track
+                            .as_ref()
+                            .map(|t| t.id.clone())
+                            .unwrap_or_default(),
+                        mime_hint: None,
+                        bytes,
+                        origin: ArtworkOrigin::Player,
+                        source_url: Some(url),
+                    });
                 }
-            } else if let Some(t) = raw.now.track.as_mut() {
-                t.source.url = Some(url);
+            } else {
+                raw.artwork_url = Some(url);
             }
         }
         Ok(raw)
@@ -407,7 +423,10 @@ impl LinuxSession {
                     .call_method("SetPosition", &(path, micros))
                     .await
                     .map_err(|e| BridgeError::other(format!("MPRIS SetPosition 失败：{e}")))?;
-                Ok(ControlOutcome::ok_effective(name, format!("{:.1}s", position_ms as f64 / 1000.0)))
+                Ok(ControlOutcome::ok_effective(
+                    name,
+                    format!("{:.1}s", position_ms as f64 / 1000.0),
+                ))
             }
             TransportCommand::SeekBy { delta_ms } => {
                 // 相对定位用 Seek(Offset)（单位微秒），不需要 trackid
@@ -451,7 +470,10 @@ impl LinuxSession {
                     .set_property("Shuffle", !cur)
                     .await
                     .map_err(|e| BridgeError::other(format!("设置 Shuffle 失败：{e}")))?;
-                Ok(ControlOutcome::ok_effective(name, format!("shuffle={}", !cur)))
+                Ok(ControlOutcome::ok_effective(
+                    name,
+                    format!("shuffle={}", !cur),
+                ))
             }
             TransportCommand::SetVolume { volume } => {
                 proxy
@@ -580,9 +602,7 @@ fn percent_decode(s: &str) -> String {
 
 /// 在同步上下文里跑一小段异步逻辑（只用于 `diagnose`，不参与主链路）。
 fn futures_lite_block_on<F: std::future::Future>(fut: F) -> F::Output {
-    tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(fut)
-    })
+    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(fut))
 }
 
 #[cfg(test)]
@@ -632,7 +652,11 @@ mod tests {
         let path = owned(Value::ObjectPath(
             zbus::zvariant::ObjectPath::try_from("/org/mpris/track/1").unwrap(),
         ));
-        assert_eq!(as_string(&path).as_deref(), Some("/org/mpris/track/1"), "trackid 是对象路径");
+        assert_eq!(
+            as_string(&path).as_deref(),
+            Some("/org/mpris/track/1"),
+            "trackid 是对象路径"
+        );
 
         let arr = owned(Value::Array(zbus::zvariant::Array::from(vec!["A", "B"])));
         assert_eq!(as_strings(&arr), vec!["A", "B"]);
@@ -644,6 +668,10 @@ mod tests {
         assert_eq!(as_i64(&owned(12i64)), Some(12));
         assert_eq!(as_i64(&owned(42i32)), Some(42), "不同整型都要认");
         assert_eq!(as_i64(&owned(true)), None, "布尔不是整数");
-        assert_eq!(as_strings(&owned(7u8)), Vec::<String>::new(), "数字不是字符串");
+        assert_eq!(
+            as_strings(&owned(7u8)),
+            Vec::<String>::new(),
+            "数字不是字符串"
+        );
     }
 }

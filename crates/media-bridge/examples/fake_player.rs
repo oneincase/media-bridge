@@ -56,7 +56,11 @@ mod mac {
             value_cb: *const c_void,
         ) -> *mut c_void;
         fn CFDictionarySetValue(dict: *mut c_void, key: *const c_void, value: *const c_void);
-        fn CFStringCreateWithCString(alloc: *const c_void, s: *const c_char, enc: u32) -> *mut c_void;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            s: *const c_char,
+            enc: u32,
+        ) -> *mut c_void;
         fn CFNumberCreate(alloc: *const c_void, t: isize, value: *const c_void) -> *mut c_void;
         fn CFRelease(cf: *const c_void);
         static kCFTypeDictionaryKeyCallBacks: c_void;
@@ -98,7 +102,11 @@ mod mac {
             if !self.playing.load(Ordering::Relaxed) {
                 return base;
             }
-            let anchor = self.anchor_at.lock().map(|g| *g).unwrap_or_else(|_| Instant::now());
+            let anchor = self
+                .anchor_at
+                .lock()
+                .map(|g| *g)
+                .unwrap_or_else(|_| Instant::now());
             (base + anchor.elapsed().as_secs_f64()).min(self.duration_s)
         }
 
@@ -142,10 +150,13 @@ mod mac {
             println!("{line}");
             use std::io::Write;
             let _ = std::io::stdout().flush();
-            if let Some(path) = &self.log_path {
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                    let _ = writeln!(f, "{line}");
-                }
+            if let Some(path) = &self.log_path
+                && let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+            {
+                let _ = writeln!(f, "{line}");
             }
         }
     }
@@ -161,7 +172,9 @@ mod mac {
         let _ = PLAYER.set(player);
 
         extern "C" fn on_signal(_: c_int) {
-            let n = current_player().map(|p| p.commands.load(Ordering::Relaxed)).unwrap_or(0);
+            let n = current_player()
+                .map(|p| p.commands.load(Ordering::Relaxed))
+                .unwrap_or(0);
             cleanup();
             println!("BYE commands={n}");
             std::process::exit(0);
@@ -180,7 +193,9 @@ mod mac {
             }
             // MediaRemote 只认「应用」的媒体会话。命令行进程先走一遍 AppKit 的启动流程，
             // 把自己变成一个没有 Dock 图标的附件应用（LSUIElement / Accessory）。
-            if let Some(framework) = dlopen_framework("/System/Library/Frameworks/AppKit.framework/AppKit") {
+            if let Some(framework) =
+                dlopen_framework("/System/Library/Frameworks/AppKit.framework/AppKit")
+            {
                 let _ = framework;
                 if let Some(app_cls) = AnyClass::get(c"NSApplication") {
                     let app: *mut AnyObject = msg_send![app_cls, sharedApplication];
@@ -291,9 +306,18 @@ mod mac {
                     CFDictionarySetValue(dict, k, v);
                 }
             };
-            put(key("kMRMediaRemoteNowPlayingInfoTitle"), cfstr(&player.current_title()));
-            put(key("kMRMediaRemoteNowPlayingInfoArtist"), cfstr(&player.artist));
-            put(key("kMRMediaRemoteNowPlayingInfoAlbum"), cfstr(&player.album));
+            put(
+                key("kMRMediaRemoteNowPlayingInfoTitle"),
+                cfstr(&player.current_title()),
+            );
+            put(
+                key("kMRMediaRemoteNowPlayingInfoArtist"),
+                cfstr(&player.artist),
+            );
+            put(
+                key("kMRMediaRemoteNowPlayingInfoAlbum"),
+                cfstr(&player.album),
+            );
             put(
                 key("kMRMediaRemoteNowPlayingInfoDuration"),
                 cfnum(player.duration_s),
@@ -302,11 +326,18 @@ mod mac {
                 key("kMRMediaRemoteNowPlayingInfoElapsedTime"),
                 cfnum(player.elapsed_s()),
             );
-            let rate = if player.playing.load(Ordering::Relaxed) { 1.0 } else { 0.0 };
+            let rate = if player.playing.load(Ordering::Relaxed) {
+                1.0
+            } else {
+                0.0
+            };
             put(key("kMRMediaRemoteNowPlayingInfoPlaybackRate"), cfnum(rate));
             put(
                 key("kMRMediaRemoteNowPlayingInfoContentItemIdentifier"),
-                cfstr(&format!("mb-test:{}", player.track_no.load(Ordering::Relaxed))),
+                cfstr(&format!(
+                    "mb-test:{}",
+                    player.track_no.load(Ordering::Relaxed)
+                )),
             );
 
             let f: unsafe extern "C" fn(*const c_void) = std::mem::transmute(set_info);
@@ -370,14 +401,46 @@ mod mac {
                     let _: () = msg_send![dict, setObject: v, forKey: k];
                 }
             }
-            put(dict, key("MPMediaItemPropertyTitle"), nsstr(&player.current_title()));
-            put(dict, key("MPMediaItemPropertyArtist"), nsstr(&player.artist));
-            put(dict, key("MPMediaItemPropertyAlbumTitle"), nsstr(&player.album));
-            put(dict, key("MPMediaItemPropertyPlaybackDuration"), nsnum(player.duration_s));
-            put(dict, key("MPNowPlayingInfoPropertyElapsedPlaybackTime"), nsnum(player.elapsed_s()));
-            let rate = if player.playing.load(Ordering::Relaxed) { 1.0 } else { 0.0 };
-            put(dict, key("MPNowPlayingInfoPropertyPlaybackRate"), nsnum(rate));
-            put(dict, key("MPNowPlayingInfoPropertyDefaultPlaybackRate"), nsnum(1.0));
+            put(
+                dict,
+                key("MPMediaItemPropertyTitle"),
+                nsstr(&player.current_title()),
+            );
+            put(
+                dict,
+                key("MPMediaItemPropertyArtist"),
+                nsstr(&player.artist),
+            );
+            put(
+                dict,
+                key("MPMediaItemPropertyAlbumTitle"),
+                nsstr(&player.album),
+            );
+            put(
+                dict,
+                key("MPMediaItemPropertyPlaybackDuration"),
+                nsnum(player.duration_s),
+            );
+            put(
+                dict,
+                key("MPNowPlayingInfoPropertyElapsedPlaybackTime"),
+                nsnum(player.elapsed_s()),
+            );
+            let rate = if player.playing.load(Ordering::Relaxed) {
+                1.0
+            } else {
+                0.0
+            };
+            put(
+                dict,
+                key("MPNowPlayingInfoPropertyPlaybackRate"),
+                nsnum(rate),
+            );
+            put(
+                dict,
+                key("MPNowPlayingInfoPropertyDefaultPlaybackRate"),
+                nsnum(1.0),
+            );
             Some(dict)
         }
     }
@@ -448,7 +511,8 @@ mod mac {
                     RcBlock::new(move |ev: *mut AnyObject| -> isize {
                         autoreleasepool(|_| handle_command(which, ev))
                     });
-                let _: *mut AnyObject = msg_send![cmd, addTargetWithHandler: RcBlock::as_ptr(&handler)];
+                let _: *mut AnyObject =
+                    msg_send![cmd, addTargetWithHandler: RcBlock::as_ptr(&handler)];
                 // 命令中心会 retain 这个 block；这里再故意漏一份引用，确保即使某个系统版本
                 // 不 retain 也不会用到已释放的 block（进程生命周期内几十字节，无所谓）
                 std::mem::forget(handler);
@@ -493,20 +557,36 @@ mod mac {
                     p.log_cmd("previous", "");
                 }
                 Cmd::SeekPosition => {
-                    let t: f64 = if ev.is_null() { 0.0 } else { msg_send![ev, positionTime] };
+                    let t: f64 = if ev.is_null() {
+                        0.0
+                    } else {
+                        msg_send![ev, positionTime]
+                    };
                     p.reanchor(t);
                     p.log_cmd("seek", &format!("to={t:.3}s"));
                 }
                 Cmd::Repeat => {
-                    let m: isize = if ev.is_null() { -1 } else { msg_send![ev, mode] };
+                    let m: isize = if ev.is_null() {
+                        -1
+                    } else {
+                        msg_send![ev, mode]
+                    };
                     p.log_cmd("repeat", &format!("mode={m}"));
                 }
                 Cmd::Shuffle => {
-                    let t: isize = if ev.is_null() { -1 } else { msg_send![ev, shuffleType] };
+                    let t: isize = if ev.is_null() {
+                        -1
+                    } else {
+                        msg_send![ev, shuffleType]
+                    };
                     p.log_cmd("shuffle", &format!("type={t}"));
                 }
                 Cmd::Rate => {
-                    let r: f32 = if ev.is_null() { 0.0 } else { msg_send![ev, playbackRate] };
+                    let r: f32 = if ev.is_null() {
+                        0.0
+                    } else {
+                        msg_send![ev, playbackRate]
+                    };
                     p.log_cmd("rate", &format!("rate={r}"));
                 }
             }
@@ -598,7 +678,8 @@ mod mac {
     /// 从私有框架取一个 `void(BOOL)` 形状的函数。
     fn load_private_bool(name: &str) -> Option<unsafe extern "C" fn(bool)> {
         let path =
-            CString::new("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote").ok()?;
+            CString::new("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote")
+                .ok()?;
         let h = unsafe { dlopen(path.as_ptr(), RTLD_NOW) };
         if h.is_null() {
             return None;
@@ -609,6 +690,6 @@ mod mac {
             return None;
         }
         // 签名不确定（void 或 Boolean）时按 void 调：返回值忽略，ABI 上安全
-        Some(unsafe { std::mem::transmute(p) })
+        Some(unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(bool)>(p) })
     }
 }

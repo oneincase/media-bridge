@@ -44,6 +44,7 @@ pub async fn serve(bridge: Arc<MediaBridge>, verbose: bool) -> Result<()> {
         }
     });
 
+    let mut tasks = tokio::task::JoinSet::new();
     let subs = Arc::new(Mutex::new(Subscriptions::defaults()));
 
     // 事件转发：订阅表是连接级的，每次发之前现查一遍（订阅可以随时改）
@@ -51,7 +52,7 @@ pub async fn serve(bridge: Arc<MediaBridge>, verbose: bool) -> Result<()> {
         let mut events = bridge.subscribe();
         let tx = tx.clone();
         let subs = subs.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             loop {
                 match events.recv().await {
                     Ok(ev) => {
@@ -73,7 +74,7 @@ pub async fn serve(bridge: Arc<MediaBridge>, verbose: bool) -> Result<()> {
         let tx = tx.clone();
         let subs = subs.clone();
         let bridge = bridge.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             loop {
                 let interval = subs.lock().await.spectrum_interval();
                 match interval {
@@ -100,16 +101,10 @@ pub async fn serve(bridge: Arc<MediaBridge>, verbose: bool) -> Result<()> {
     if let Some(mut pcm) = bridge.subscribe_pcm() {
         let tx = tx.clone();
         let subs = subs.clone();
-        tokio::spawn(async move {
-            loop {
-                match pcm.recv().await {
-                    Ok(chunk) => {
-                        if subs.lock().await.wants("pcm") && tx.send(pcm_to_value(&chunk)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => break,
+        tasks.spawn(async move {
+            while let Some(chunk) = super::next_pcm(&mut pcm).await {
+                if subs.lock().await.wants("pcm") && tx.send(pcm_to_value(&chunk)).await.is_err() {
+                    break;
                 }
             }
         });
@@ -133,36 +128,47 @@ pub async fn serve(bridge: Arc<MediaBridge>, verbose: bool) -> Result<()> {
                     None,
                     &crate::error::BridgeError::Protocol(format!("请求不是合法 JSON 行：{e}")),
                 );
-                let _ = tx.send(serde_json::to_value(resp).unwrap_or(Value::Null)).await;
+                let _ = tx
+                    .send(serde_json::to_value(resp).unwrap_or(Value::Null))
+                    .await;
                 continue;
             }
         };
         let mut guard = subs.lock().await;
         let resp = dispatch(&bridge, &mut guard, req).await;
         drop(guard);
-        if tx.send(serde_json::to_value(resp).unwrap_or(Value::Null)).await.is_err() {
+        if tx
+            .send(serde_json::to_value(resp).unwrap_or(Value::Null))
+            .await
+            .is_err()
+        {
             break;
         }
     }
 
     // stdin 关闭：把队列里剩下的响应写完再退出
+    tasks.shutdown().await;
     drop(tx);
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer).await;
+    super::drain_writer(writer).await;
     bridge.stop();
     Ok(())
 }
 
 /// 把一条事件也写进 stderr（`--verbose` 排查用）。
 pub fn log_event_stderr(ev: &Event) {
-    eprintln!("[media-bridge] {} {}", ev.name(), crate::util::truncate(&event_to_value(ev).to_string(), 300));
+    eprintln!(
+        "[media-bridge] {} {}",
+        ev.name(),
+        crate::util::truncate(&event_to_value(ev).to_string(), 300)
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::audio::AudioConfig;
-    use crate::platform::mock::MockConfig;
     use crate::platform::Provider;
+    use crate::platform::mock::MockConfig;
     use crate::service::BridgeConfig;
 
     fn bridge() -> Arc<MediaBridge> {
@@ -174,7 +180,10 @@ mod tests {
             provider: Provider::Mock,
             mock: MockConfig::default(),
             cache_dir: Some(dir),
-            audio: AudioConfig { enabled: false, ..Default::default() },
+            audio: AudioConfig {
+                enabled: false,
+                ..Default::default()
+            },
             lyrics_online: false,
             ..Default::default()
         })

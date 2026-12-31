@@ -8,7 +8,7 @@
 //!   - **按魔数定类型**，不信播放器自称的 MIME（存错后缀 = 浏览器不显示）。
 //!   - **内容定名**：文件名带内容指纹，所以「同一个文件永远同一份内容」，
 //!     消费端读到的文件不会被就地改写（避免读到一半的图）。
-//!   - **换曲才换图**：`key` 不变就不重写（播放器每秒都重发同一张封面的字节，
+//!   - **按内容复用**：键与字节都相同才复用（播放器每秒都重发同一张封面的字节，
 //!     不去重就是每秒写一次盘）。
 
 use std::path::{Path, PathBuf};
@@ -20,6 +20,26 @@ use crate::util::{ext_for_mime, image_size, normalize_mime, short_hash, sniff_im
 
 /// 默认保留的历史封面数量（`<dir>/covers/` 里）。
 const DEFAULT_KEEP: usize = 8;
+
+#[cfg(any(feature = "online", target_os = "linux", test))]
+pub(crate) const MAX_COVER_BYTES: u64 = 10 * 1024 * 1024;
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn read_local_cover(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let meta = path.metadata()?;
+    if !meta.is_file() || meta.len() > MAX_COVER_BYTES {
+        return Err(std::io::Error::other("封面必须是 10 MiB 以内的普通文件"));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_COVER_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_COVER_BYTES {
+        return Err(std::io::Error::other("封面过大"));
+    }
+    Ok(bytes)
+}
 
 /// 封面缓存。
 pub struct ArtworkCache {
@@ -60,12 +80,15 @@ impl ArtworkCache {
 
     /// 当前封面的 `key`（用于判断要不要重新取）。
     pub fn current_key(&self) -> Option<String> {
-        self.current.read().ok().and_then(|g| g.as_ref().map(|a| a.key.clone()))
+        self.current
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.key.clone()))
     }
 
     /// 存一张封面。
     ///
-    /// - `key` 与当前封面相同的直接返回现有结果（不写盘）；
+    /// - `key` 和内容与当前封面相同的复用文件（不写盘）；
     /// - 类型按魔数嗅探，嗅不出且 `mime_hint` 也不是图片则返回 `Unsupported`
     ///   （**宁可不显示，也不要给消费端一个解码不了的破图**）；
     /// - 落盘用「临时文件 + rename」，保证消费端读到的永远是完整文件。
@@ -80,13 +103,6 @@ impl ArtworkCache {
         if bytes.is_empty() {
             return Err(BridgeError::unavailable("封面数据为空"));
         }
-        // 已经存过同一张：直接复用（播放器每次轮询都会重发同样的字节）
-        if let Some(cur) = self.current()
-            && cur.key == key
-        {
-            return Ok(cur);
-        }
-
         let hint = mime_hint.and_then(normalize_mime);
         let mime = match sniff_image_mime(bytes) {
             Some(m) => m.to_string(),
@@ -102,12 +118,20 @@ impl ArtworkCache {
         };
 
         let ext = ext_for_mime(&mime);
-        let name = format!("cover-{}.{}", short_hash(&format!("{key}|{mime}|{}", bytes.len())), ext);
+        let name = format!(
+            "cover-{}.{}",
+            short_hash(&format!(
+                "{key}|{mime}|{:016x}",
+                crate::util::fnv1a64(bytes)
+            )),
+            ext
+        );
         let dir = self.covers_dir();
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(&name);
 
-        if !path.exists() {
+        let created = !path.exists();
+        if created {
             // 临时文件名必须**每次调用都不同**（进程 id + 计数器）：两个进程/两个线程同时
             // 存同一张封面时，若共用同一个临时名，先 rename 的那个会把临时文件「拿走」，
             // 后 rename 的直接 ENOENT 失败 —— 现象是「有时没封面」，极难复现。
@@ -121,12 +145,12 @@ impl ArtworkCache {
                 Ok(()) => {}
                 Err(e) => {
                     let _ = std::fs::remove_file(&tmp);
-                    if !path.exists() {
+                    let created = !path.exists();
+                    if created {
                         return Err(BridgeError::Io(e));
                     }
                 }
             }
-            let _ = self.prune();
         }
 
         let (width, height) = match image_size(bytes) {
@@ -146,6 +170,9 @@ impl ArtworkCache {
         };
         if let Ok(mut g) = self.current.write() {
             *g = Some(art.clone());
+        }
+        if created {
+            self.prune();
         }
         Ok(art)
     }
@@ -172,8 +199,7 @@ impl ArtworkCache {
                     return None;
                 }
                 if p.extension().is_some_and(|x| x == "tmp") {
-                    // 顺手清掉上次崩溃留下的临时文件
-                    let _ = std::fs::remove_file(&p);
+                    // 另一实例可能正在写。
                     return None;
                 }
                 Some((md.modified().unwrap_or(std::time::UNIX_EPOCH), p))
@@ -186,7 +212,10 @@ impl ArtworkCache {
         let drop_count = files.len() - self.keep;
         let current_path = self.current().and_then(|a| a.path);
         let mut removed = 0;
-        for (_, p) in files.into_iter().take(drop_count) {
+        for (_, p) in files.into_iter() {
+            if removed >= drop_count {
+                break;
+            }
             // 正在用的那张别删
             if Some(&p) == current_path.as_ref() {
                 continue;
@@ -211,16 +240,46 @@ mod tests {
     }
 
     const PNG: &[u8] = &[
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', //
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D',
+        b'R', //
         0, 0, 0x01, 0x40, 0, 0, 0x00, 0xF0, 8, 6, 0, 0, 0,
     ];
+
+    #[test]
+    fn same_size_replacement_survives_cache_reopen() {
+        let dir = tmp_dir();
+        let cache = ArtworkCache::new(&dir);
+        let old = cache
+            .store("same", None, PNG, ArtworkOrigin::Player, None)
+            .unwrap();
+        let mut changed = PNG.to_vec();
+        *changed.last_mut().unwrap() = 1;
+        let new = cache
+            .store("same", None, &changed, ArtworkOrigin::Player, None)
+            .unwrap();
+        assert_ne!(old.path, new.path);
+        let reopened = ArtworkCache::new(&dir)
+            .store("same", None, &changed, ArtworkOrigin::Player, None)
+            .unwrap();
+        assert_eq!(new.path, reopened.path);
+        let path = new.path.unwrap();
+        assert_eq!(read_local_cover(&path).unwrap(), changed);
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_COVER_BYTES + 1)
+            .unwrap();
+        assert!(read_local_cover(&path).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn stores_file_with_sniffed_type_and_size() {
         let dir = tmp_dir();
         let cache = ArtworkCache::new(&dir);
         // 播放器自称 jpeg，实际是 PNG —— 必须按 PNG 存
-        let art = cache.store("k1", Some("image/jpeg"), PNG, ArtworkOrigin::Player, None).unwrap();
+        let art = cache
+            .store("k1", Some("image/jpeg"), PNG, ArtworkOrigin::Player, None)
+            .unwrap();
         assert_eq!(art.mime, "image/png");
         assert_eq!((art.width, art.height), (Some(320), Some(240)));
         let path = art.path.clone().unwrap();
@@ -235,12 +294,22 @@ mod tests {
     fn same_key_does_not_rewrite_the_file() {
         let dir = tmp_dir();
         let cache = ArtworkCache::new(&dir);
-        let a = cache.store("k1", None, PNG, ArtworkOrigin::Player, None).unwrap();
-        let mtime = std::fs::metadata(a.path.as_ref().unwrap()).unwrap().modified().unwrap();
+        let a = cache
+            .store("k1", None, PNG, ArtworkOrigin::Player, None)
+            .unwrap();
+        let mtime = std::fs::metadata(a.path.as_ref().unwrap())
+            .unwrap()
+            .modified()
+            .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        let b = cache.store("k1", None, PNG, ArtworkOrigin::Player, None).unwrap();
+        let b = cache
+            .store("k1", None, PNG, ArtworkOrigin::Player, None)
+            .unwrap();
         assert_eq!(a.path, b.path);
-        let mtime2 = std::fs::metadata(b.path.as_ref().unwrap()).unwrap().modified().unwrap();
+        let mtime2 = std::fs::metadata(b.path.as_ref().unwrap())
+            .unwrap()
+            .modified()
+            .unwrap();
         assert_eq!(mtime, mtime2, "同一个 key 不应重新写盘");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -249,10 +318,17 @@ mod tests {
     fn new_key_switches_current_and_keeps_old_file_readable() {
         let dir = tmp_dir();
         let cache = ArtworkCache::new(&dir);
-        let a = cache.store("k1", None, PNG, ArtworkOrigin::Player, None).unwrap();
-        let b = cache.store("k2", None, PNG, ArtworkOrigin::Player, None).unwrap();
+        let a = cache
+            .store("k1", None, PNG, ArtworkOrigin::Player, None)
+            .unwrap();
+        let b = cache
+            .store("k2", None, PNG, ArtworkOrigin::Player, None)
+            .unwrap();
         assert_ne!(a.path, b.path, "不同 key 用不同文件（避免就地改写）");
-        assert!(a.path.as_ref().unwrap().exists(), "旧文件仍在（消费端可能还在读）");
+        assert!(
+            a.path.as_ref().unwrap().exists(),
+            "旧文件仍在（消费端可能还在读）"
+        );
         assert_eq!(cache.current().unwrap().key, "k2");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -262,7 +338,13 @@ mod tests {
         let dir = tmp_dir();
         let cache = ArtworkCache::new(&dir);
         let err = cache
-            .store("k", Some("application/octet-stream"), b"not an image at all", ArtworkOrigin::Player, None)
+            .store(
+                "k",
+                Some("application/octet-stream"),
+                b"not an image at all",
+                ArtworkOrigin::Player,
+                None,
+            )
             .unwrap_err();
         assert_eq!(err.code(), "unsupported");
         assert!(cache.current().is_none());
@@ -273,7 +355,11 @@ mod tests {
     fn empty_bytes_are_rejected() {
         let dir = tmp_dir();
         let cache = ArtworkCache::new(&dir);
-        assert!(cache.store("k", None, b"", ArtworkOrigin::Player, None).is_err());
+        assert!(
+            cache
+                .store("k", None, b"", ArtworkOrigin::Player, None)
+                .is_err()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -289,7 +375,10 @@ mod tests {
                 .unwrap();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let files: Vec<_> = std::fs::read_dir(cache.covers_dir()).unwrap().flatten().collect();
+        let files: Vec<_> = std::fs::read_dir(cache.covers_dir())
+            .unwrap()
+            .flatten()
+            .collect();
         assert!(files.len() <= 3, "应只保留 3 个，实际 {}", files.len());
         let cur = cache.current().unwrap().path.unwrap();
         assert!(cur.exists(), "当前封面必须还在");
@@ -300,7 +389,9 @@ mod tests {
     fn clear_resets_current() {
         let dir = tmp_dir();
         let cache = ArtworkCache::new(&dir);
-        cache.store("k", None, PNG, ArtworkOrigin::Player, None).unwrap();
+        cache
+            .store("k", None, PNG, ArtworkOrigin::Player, None)
+            .unwrap();
         cache.clear();
         assert!(cache.current().is_none());
         assert!(cache.current_key().is_none());

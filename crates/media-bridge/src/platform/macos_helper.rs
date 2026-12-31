@@ -13,7 +13,7 @@
 //!
 //! 直连路径保留着：macOS 15.4 以下它才是对的那条路，这里失败时会回退过去。
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -106,20 +106,32 @@ fn dylib_path() -> Option<&'static Path> {
 /// 跑一次 helper，拿回 JSON（`with_artwork` 决定是否附带封面字节）。
 fn read_json(with_artwork: bool) -> Option<serde_json::Value> {
     let dylib = dylib_path()?;
-    let mut child = Command::new(PERL)
+    let mut command = Command::new(PERL);
+    command
         .arg("-e")
         .arg(PERL_SCRIPT)
         .arg(dylib)
-        .arg(if with_artwork { "art" } else { "plain" })
+        .arg(if with_artwork { "art" } else { "plain" });
+    run_json(&mut command)
+}
+
+fn run_json(command: &mut Command) -> Option<serde_json::Value> {
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    // 封面可能超过管道容量，必须在等待进程退出的同时读取 stdout。
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
     let deadline = Instant::now() + CALL_TIMEOUT;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() > deadline {
                     let _ = child.kill();
@@ -128,13 +140,33 @@ fn read_json(with_artwork: bool) -> Option<serde_json::Value> {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => return None,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
+    };
+    let out = reader.join().ok()?.ok()?;
+    if !status.success() {
+        return None;
     }
-    let out = child.wait_with_output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().rev().find(|l| l.trim_start().starts_with('{'))?;
+    let text = String::from_utf8_lossy(&out);
+    let line = text
+        .lines()
+        .rev()
+        .find(|l| l.trim_start().starts_with('{'))?;
     serde_json::from_str(line).ok()
+}
+
+fn is_quicktime(pid: i32) -> bool {
+    unsafe extern "C" {
+        fn proc_name(pid: i32, buf: *mut std::ffi::c_void, size: u32) -> i32;
+    }
+    let mut buf = [0u8; 128];
+    // SAFETY: buf 有完整的 128 字节可写空间。
+    let n = unsafe { proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    n > 0 && buf.get(..n as usize) == Some(b"QuickTime Player")
 }
 
 /// 读一次 now-playing，映射成平台层快照。
@@ -142,8 +174,9 @@ fn read_json(with_artwork: bool) -> Option<serde_json::Value> {
 /// `with_artwork` 由上层按「换曲了没」决定：例行轮询不带封面（省掉几百 KB 的搬运），
 /// 换曲那一拍才带 —— service 层的「永不降级」会保留同一首的上一张封面。
 pub fn snapshot_blocking(with_artwork: bool, now_ms: u64) -> Result<RawNowPlaying> {
-    let value = read_json(with_artwork)
-        .ok_or_else(|| BridgeError::unavailable("macOS helper 读取失败（perl 或 helper 不可用）"))?;
+    let value = read_json(with_artwork).ok_or_else(|| {
+        BridgeError::unavailable("macOS helper 读取失败（perl 或 helper 不可用）")
+    })?;
     if value.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         let err = value
             .get("error")
@@ -155,7 +188,13 @@ pub fn snapshot_blocking(with_artwork: bool, now_ms: u64) -> Result<RawNowPlayin
         return Ok(RawNowPlaying::empty(now_ms));
     }
 
-    let s = |k: &str| value.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let s = |k: &str| {
+        value
+            .get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
     // 毫秒：整数或浮点都收 —— 早先 helper 发的是 211167.0，只认 as_u64 会静默变 0
     let u = |k: &str| {
         value
@@ -169,22 +208,28 @@ pub fn snapshot_blocking(with_artwork: bool, now_ms: u64) -> Result<RawNowPlayin
     let content_id = s("contentId");
     let duration_ms = u("durationMs");
     let position_ms = u("positionMs");
-    let track_id = if content_id.is_empty() {
+    let pid = u("appPid") as i32;
+    let track_id = if pid > 0 && is_quicktime(pid) {
+        // QuickTime 在暂停和定位时重建 contentId。用同一进程内的文件名和时长保持身份。
+        format!("quicktime:{pid}:{title}:{duration_ms}")
+    } else if content_id.is_empty() {
         format!("{artist}|{title}|{album}")
     } else {
         content_id.clone()
     };
 
-    let playing = value.get("playing").and_then(|v| v.as_bool()).unwrap_or(false);
-    // 位置来自 CalculatedElapsedTime（系统算好的当前值），所以按「刚轮询到」记时
-    let playback = Playback {
+    let playing = value
+        .get("playing")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut playback = Playback {
         state: if playing {
             PlaybackState::Playing
         } else {
             PlaybackState::Paused
         },
         position_ms,
-        position_source: if duration_ms > 0 || position_ms > 0 {
+        position_source: if value.get("positionMs").is_some_and(|v| v.is_number()) {
             PositionSource::Polled
         } else {
             PositionSource::Unavailable
@@ -198,9 +243,18 @@ pub fn snapshot_blocking(with_artwork: bool, now_ms: u64) -> Result<RawNowPlayin
             .and_then(|v| v.as_i64())
             .map(super::macos::repeat_raw_to_loop)
             .unwrap_or(LoopMode::Unknown),
-        shuffle: value.get("shuffleMode").and_then(|v| v.as_i64()).map(|v| v != 0),
-        updated_at_ms: now_ms,
+        shuffle: value
+            .get("shuffleMode")
+            .and_then(|v| v.as_i64())
+            .map(|v| v != 0),
+        updated_at_ms: value
+            .get("positionAtMs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(now_ms),
     };
+    // 统一到本次采样时刻，避免相对定位使用过期的 ElapsedTime。
+    playback.position_ms = playback.position_at(now_ms);
+    playback.updated_at_ms = now_ms;
 
     let app_pid = value
         .get("appPid")
@@ -216,7 +270,10 @@ pub fn snapshot_blocking(with_artwork: bool, now_ms: u64) -> Result<RawNowPlayin
         genre: s("genre"),
         composer: String::new(),
         year: None,
-        track_number: value.get("trackNumber").and_then(|v| v.as_i64()).map(|v| v as u32),
+        track_number: value
+            .get("trackNumber")
+            .and_then(|v| v.as_i64())
+            .map(|v| v as u32),
         duration_ms,
         artwork: None,
         lyrics: None,
@@ -242,6 +299,7 @@ pub fn snapshot_blocking(with_artwork: bool, now_ms: u64) -> Result<RawNowPlayin
             captured_at_ms: now_ms,
         },
         artwork_raw: None,
+        artwork_url: None,
     };
 
     if with_artwork
@@ -265,4 +323,17 @@ pub fn snapshot_blocking(with_artwork: bool, now_ms: u64) -> Result<RawNowPlayin
     }
 
     Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_json_larger_than_a_pipe_buffer() {
+        let mut cmd = Command::new(PERL);
+        cmd.args(["-e", r#"print '{"cover":"', 'x' x 1048576, '"}'"#]);
+        let value = run_json(&mut cmd).unwrap();
+        assert_eq!(value["cover"].as_str().unwrap().len(), 1048576);
+    }
 }

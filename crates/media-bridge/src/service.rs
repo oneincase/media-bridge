@@ -32,20 +32,139 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+use crate::VERSION;
 use crate::artwork::ArtworkCache;
 use crate::audio::{AudioCapture, AudioConfig};
 use crate::error::{BridgeError, Result};
 use crate::lyrics::{LyricsQuery, LyricsResolver};
-use crate::platform::{mock::MockConfig, Provider, RawNowPlaying, Session};
+use crate::platform::{Provider, RawNowPlaying, Session, mock::MockConfig};
 use crate::types::{
-    Artwork, ControlOutcome, Lyrics, NowPlaying, SourceState, SourceStatus, Status,
-    Track, TransportCommand,
+    Artwork, ControlOutcome, Lyrics, NowPlaying, SourceState, SourceStatus, Status, Track,
+    TransportCommand,
 };
 use crate::util::now_ms;
-use crate::VERSION;
 
 /// 位置「跳变」判定阈值：外推预测值与实际值的差超过它，就算发生过 seek。
-const POSITION_JUMP_MS: i64 = 2500;
+const POSITION_JUMP_MS: u64 = 2500;
+
+#[derive(Default)]
+struct PollFailures {
+    last: Option<String>,
+    count: u32,
+}
+
+impl PollFailures {
+    fn update(&mut self, error: Option<String>) -> bool {
+        let changed = self.last != error;
+        self.count = if error.is_some() {
+            self.count.saturating_add(1)
+        } else {
+            0
+        };
+        self.last = error;
+        changed && self.last.is_some()
+    }
+
+    fn delay(&self, normal: u64) -> u64 {
+        if self.count == 0 {
+            return normal.clamp(50, 120_000);
+        }
+        (normal
+            .max(1000)
+            .saturating_mul(1 << (self.count - 1).min(6)))
+        .min(120_000)
+    }
+}
+
+// 只使用回读数据构造 effective。未知状态、读失败或未达目标时不宣称生效。
+fn verify_outcome(
+    mut result: ControlOutcome,
+    cmd: &TransportCommand,
+    before: &NowPlaying,
+    after: Option<&NowPlaying>,
+) -> ControlOutcome {
+    use crate::types::{LoopMode, PlaybackState, PositionSource};
+    use TransportCommand::*;
+    result.effective = None;
+    if !result.accepted {
+        return result;
+    }
+    result.applied = false;
+    let Some(now) = after else {
+        result.reason = Some("已接受命令，但回读失败".into());
+        return result;
+    };
+    let p = &now.playback;
+    let old = &before.playback;
+    if !now.has_media && !matches!(cmd, Stop) {
+        result.reason = Some("回读未找到媒体，无法确认".into());
+        return result;
+    }
+    let tracks = before.track.as_ref().zip(now.track.as_ref());
+    if tracks.is_some_and(|(a, b)| a.source.app_id != b.source.app_id) {
+        result.reason = Some("回读时播放器已改变，无法确认".into());
+        return result;
+    }
+    let changed = tracks.is_some_and(|(a, b)| a.id != b.id);
+    let seek = |target: u64| {
+        let target = if p.duration_ms > 0 {
+            target.min(p.duration_ms)
+        } else {
+            target
+        };
+        let tolerance = (old.position_ms.abs_diff(target) / 2).clamp(50, 1000);
+        let advanced = if p.state.is_playing() {
+            (p.updated_at_ms.saturating_sub(old.updated_at_ms) as f64 * p.rate.max(0.)) as u64
+        } else {
+            0
+        };
+        (!changed
+            && p.position_source == PositionSource::Polled
+            && (target.saturating_sub(tolerance)
+                ..=target.saturating_add(advanced).saturating_add(tolerance))
+                .contains(&p.position_ms))
+        .then(|| format!("{}ms", p.position_ms))
+    };
+    let state = |expected| (p.state == expected).then(|| format!("{:?}", p.state));
+    result.effective = match *cmd {
+        Play => state(PlaybackState::Playing),
+        Pause => state(PlaybackState::Paused),
+        PlayPause if old.state == PlaybackState::Playing => state(PlaybackState::Paused),
+        PlayPause if old.state != PlaybackState::Unknown => state(PlaybackState::Playing),
+        Stop => state(PlaybackState::Stopped),
+        Next | Previous if changed => now.track.as_ref().map(|t| t.id.clone()),
+        Previous if old.position_ms > 3000 => seek(0),
+        Seek { position_ms } => seek(position_ms),
+        SeekBy { delta_ms } if old.position_source != PositionSource::Unavailable => {
+            seek(old.position_ms.saturating_add_signed(delta_ms))
+        }
+        SetLoop { mode } if mode != LoopMode::Unknown && mode == p.loop_mode => {
+            Some(format!("loop={mode:?}"))
+        }
+        CycleLoop
+            if old.loop_mode != LoopMode::Unknown
+                && p.loop_mode != LoopMode::Unknown
+                && p.loop_mode != old.loop_mode =>
+        {
+            Some(format!("loop={:?}", p.loop_mode))
+        }
+        SetShuffle { on } if Some(on) == p.shuffle => Some(format!("shuffle={on}")),
+        ToggleShuffle => p
+            .shuffle
+            .filter(|v| old.shuffle == Some(!v))
+            .map(|v| format!("shuffle={v}")),
+        SetVolume { volume } => p
+            .volume
+            .filter(|v| (volume - v).abs() <= 0.01)
+            .map(|v| format!("volume={v}")),
+        SetMute { muted } if p.muted == Some(muted) => Some(format!("muted={muted}")),
+        SetRate { rate } if (p.rate - rate).abs() < 0.001 => Some(format!("rate={}", p.rate)),
+        _ => None,
+    };
+    result.applied = result.effective.is_some();
+    result.reason = (!result.applied).then(|| "已接受命令，回读尚未确认目标状态".into());
+    result
+}
 
 /// 中间件配置。
 #[derive(Debug, Clone)]
@@ -68,6 +187,8 @@ pub struct BridgeConfig {
     pub audio: AudioConfig,
     /// 是否允许在线歌词（需要编译期 `online` feature，两者同时满足才生效）
     pub lyrics_online: bool,
+    /// 允许获取平台明确提供的 HTTP(S) 封面。
+    pub artwork_online: bool,
     /// 开 HTTP 服务时，封面在快照里附带的相对地址（如 `/v1/artwork`）
     pub artwork_http_path: Option<String>,
 }
@@ -84,6 +205,7 @@ impl Default for BridgeConfig {
             burst_window_ms: 3000,
             audio: AudioConfig::default(),
             lyrics_online: true,
+            artwork_online: true,
             artwork_http_path: None,
         }
     }
@@ -98,13 +220,19 @@ impl BridgeConfig {
     }
 
     pub fn cache_dir(&self) -> PathBuf {
-        self.cache_dir.clone().unwrap_or_else(Self::default_cache_dir)
+        self.cache_dir
+            .clone()
+            .unwrap_or_else(Self::default_cache_dir)
     }
 }
 
 /// 事件流里的一条事件。
 #[derive(Debug, Clone, Serialize)]
-#[serde(tag = "event", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "event",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
 pub enum Event {
     /// 曲目变化（含「从有到没有」）
     Track { now: NowPlaying },
@@ -113,13 +241,21 @@ pub enum Event {
     /// 封面变化（已落盘，`artwork.path` 可直接用）
     Artwork { artwork: Artwork },
     /// 歌词补全（本地命中或在线命中；`lyrics = None` 表示查过但没有）
-    Lyrics { track_id: String, lyrics: Option<Lyrics>, source: String },
+    Lyrics {
+        track_id: String,
+        lyrics: Option<Lyrics>,
+        source: String,
+    },
     /// 状态变化（数据源可用性等）
     Status { status: Status },
     /// 频谱帧（只在订阅方明确要求时才推，默认不推）
     Spectrum { frame: crate::types::SpectrumFrame },
     /// 出错（按数据源分类，便于订阅方呈现）
-    Error { source: String, code: String, message: String },
+    Error {
+        source: String,
+        code: String,
+        message: String,
+    },
 }
 
 impl Event {
@@ -146,6 +282,21 @@ pub struct ControlReport {
     pub now: NowPlaying,
 }
 
+#[cfg(feature = "online")]
+struct CoverRequest {
+    track_id: String,
+    url: String,
+    started: tokio::time::Instant,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(feature = "online")]
+impl Drop for CoverRequest {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 struct State {
     now: NowPlaying,
     /// 上次发出去的「数据源状态」指纹（用来只在**变化时**推 status 事件）。
@@ -162,15 +313,16 @@ struct State {
     /// 只有 `embedded` feature 会用它，其它构建里保留字段但没人读。
     #[cfg_attr(not(feature = "embedded"), allow(dead_code))]
     embedded_artwork_tried: String,
-    /// 上次上报的「外推位置预期值」基准
-    last_position_ms: u64,
-    last_position_at_ms: u64,
     started_at_ms: u64,
     polls: u64,
+    #[cfg(feature = "online")]
+    remote: Option<CoverRequest>,
 }
 
 /// 中间件主体。
 pub struct MediaBridge {
+    #[cfg(feature = "online")]
+    weak: std::sync::Weak<Self>,
     config: BridgeConfig,
     session: Session,
     artwork: ArtworkCache,
@@ -191,11 +343,17 @@ pub struct MediaBridge {
     /// 不加锁时两次 apply 会互相踩：一个先把「已处理」标记写进去，另一个看到标记就跳过解析、
     /// 转而沿用状态里的旧值 —— 症状是**歌词/封面偶发丢失**（实测在 Linux 上 5 次里丢 1 次）。
     apply_lock: tokio::sync::Mutex<()>,
+    control_lock: tokio::sync::Mutex<()>,
+    retry_ms: AtomicU64,
 }
 
 impl MediaBridge {
     /// 构造（不启动任何采集 —— 懒启动是刻意的：没人用就不该申请麦克风/音频权限）。
-    pub fn new(config: BridgeConfig) -> Arc<Self> {
+    pub fn new(mut config: BridgeConfig) -> Arc<Self> {
+        config.audio.enabled &= cfg!(feature = "audio");
+        config.audio.pcm &= config.audio.enabled;
+        config.artwork_online &= cfg!(feature = "online");
+        config.lyrics_online &= cfg!(feature = "online");
         let cache_dir = config.cache_dir();
         let session = match config.provider {
             Provider::Mock => Session::mock(config.mock.clone()),
@@ -206,7 +364,9 @@ impl MediaBridge {
         let audio = AudioCapture::new(config.audio.clone());
         let (events, _) = tokio::sync::broadcast::channel(256);
         let metadata = session.status();
-        Arc::new(Self {
+        Arc::new_cyclic(|_weak| Self {
+            #[cfg(feature = "online")]
+            weak: _weak.clone(),
             config,
             session,
             artwork,
@@ -219,16 +379,18 @@ impl MediaBridge {
                 last_track_id: String::new(),
                 online_requested_for: String::new(),
                 embedded_artwork_tried: String::new(),
-                last_position_ms: 0,
-                last_position_at_ms: 0,
                 started_at_ms: now_ms(),
                 polls: 0,
+                #[cfg(feature = "online")]
+                remote: None,
             }),
             events,
             burst_until: AtomicU64::new(0),
             started: AtomicBool::new(false),
             poller: RwLock::new(None),
             apply_lock: tokio::sync::Mutex::new(()),
+            control_lock: tokio::sync::Mutex::new(()),
+            retry_ms: AtomicU64::new(0),
         })
     }
 
@@ -262,9 +424,13 @@ impl MediaBridge {
     /// 最新快照，但位置按当前时钟**外推到此刻**（进度条用这个）。
     pub fn snapshot_at_now(&self) -> NowPlaying {
         let mut now = self.snapshot();
-        let pos = now.playback.position_at(now_ms());
+        let timestamp = now_ms();
+        let pos = now.playback.position_at(timestamp);
         now.playback.position_ms = pos;
-        now.playback.position_source = crate::types::PositionSource::Interpolated;
+        if now.playback.position_source != crate::types::PositionSource::Unavailable {
+            now.playback.position_source = crate::types::PositionSource::Interpolated;
+            now.playback.updated_at_ms = timestamp;
+        }
         now
     }
 
@@ -285,6 +451,10 @@ impl MediaBridge {
         self.started.store(false, Ordering::SeqCst);
         if let Some(h) = self.poller.write().ok().and_then(|mut g| g.take()) {
             h.abort();
+        }
+        #[cfg(feature = "online")]
+        if let Ok(mut g) = self.state.write() {
+            g.remote = None;
         }
         self.audio.stop();
     }
@@ -311,13 +481,18 @@ impl MediaBridge {
         self.audio.frame()
     }
 
-    pub fn subscribe_pcm(&self) -> Option<tokio::sync::broadcast::Receiver<crate::audio::PcmChunk>> {
+    pub fn subscribe_pcm(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<crate::audio::PcmChunk>> {
         self.audio.subscribe_pcm()
     }
 
     /// 当前曲目的歌词：先用本地（毫秒级），必要时按需查在线。
     pub fn lyrics(&self) -> Option<Lyrics> {
-        self.state.read().ok().and_then(|g| g.now.track.as_ref()?.lyrics.clone())
+        self.state
+            .read()
+            .ok()
+            .and_then(|g| g.now.track.as_ref()?.lyrics.clone())
     }
 
     /// 强制重新解析当前曲目的歌词（`lyrics sync`）。
@@ -365,14 +540,20 @@ impl MediaBridge {
         let ls = self.lyrics.status();
         sources.push(SourceStatus::new(
             "lyrics",
-            if ls.online_enabled { SourceState::Running } else { SourceState::Idle },
+            if ls.online_enabled {
+                SourceState::Running
+            } else {
+                SourceState::Idle
+            },
             match (&ls.last_error, ls.online_enabled) {
                 (Some(e), _) => e.clone(),
                 (None, true) => format!("本地 {} + 在线 LRCLIB", ls.local_sources.join("/")),
                 (None, false) => format!("仅本地 {}", ls.local_sources.join("/")),
             },
         ));
-        let art = self.artwork.current();
+        let art = state
+            .as_ref()
+            .and_then(|g| g.now.track.as_ref()?.artwork.as_ref());
         sources.push(SourceStatus::new(
             "artwork",
             SourceState::Running,
@@ -413,18 +594,38 @@ impl MediaBridge {
 
     /// 发一条传输控制命令（第 2 期），并立刻回读到新状态。
     pub async fn control(&self, cmd: TransportCommand) -> Result<ControlReport> {
-        let outcome = self.session.control(cmd).await?;
+        let _control = self.control_lock.lock().await;
+        // 相对命令需要同一播放器的最新基准，不能使用可能早已过期的缓存。
+        if matches!(
+            cmd,
+            TransportCommand::SeekBy { .. }
+                | TransportCommand::PlayPause
+                | TransportCommand::Next
+                | TransportCommand::Previous
+                | TransportCommand::ToggleShuffle
+                | TransportCommand::CycleLoop
+        ) {
+            self.poll_once().await?;
+        }
+        let before = self.snapshot_at_now();
+        let outcome = self.session.control(cmd.clone()).await?;
         // 开突发窗口：命令发出后状态可能在几十毫秒内才真正生效
         let until = now_ms() + self.config.burst_window_ms;
         self.burst_until.store(until, Ordering::Relaxed);
         // 立即刷新一次（让调用方拿到「命令之后」的状态，不用等下一个 tick）
-        tokio::time::sleep(Duration::from_millis(self.config.burst_interval_ms.min(250))).await;
-        if let Err(e) = self.poll_once().await {
-            self.emit_error("metadata", &e);
+        tokio::time::sleep(Duration::from_millis(
+            self.config.burst_interval_ms.min(250),
+        ))
+        .await;
+        let readback = self.poll_raw().await;
+        if let Err(e) = &readback {
+            self.emit_error("metadata", e);
         }
+        let outcome = verify_outcome(outcome, &cmd, &before, readback.as_ref().ok());
+        let snapshot = readback.unwrap_or_else(|_| self.snapshot());
         Ok(ControlReport {
             outcome,
-            now: self.snapshot_at_now(),
+            now: snapshot,
         })
     }
 
@@ -435,14 +636,14 @@ impl MediaBridge {
     }
 
     fn effective_poll_ms(&self) -> u64 {
+        let retry = self.retry_ms.load(Ordering::Relaxed);
+        if retry > 0 {
+            return retry;
+        }
         if now_ms() < self.burst_until.load(Ordering::Relaxed) {
             return self.config.burst_interval_ms;
         }
-        let has_media = self
-            .state
-            .read()
-            .map(|g| g.now.has_media)
-            .unwrap_or(false);
+        let has_media = self.state.read().map(|g| g.now.has_media).unwrap_or(false);
         if has_media {
             self.config.poll_interval_ms
         } else {
@@ -452,18 +653,26 @@ impl MediaBridge {
 
     /// 轮询主循环。
     async fn run_poller(self: Arc<Self>) {
+        let mut failures = PollFailures::default();
         loop {
             if !self.started.load(Ordering::SeqCst) {
                 break;
             }
             if let Err(e) = self.poll_once().await {
-                self.emit_error("metadata", &e);
+                if failures.update(Some(e.to_string())) {
+                    self.emit_error("metadata", &e);
+                }
                 // 数据源不可用：把状态同步出去，但**不退出**（可能只是播放器还没起来）
                 if let Ok(mut g) = self.state.write() {
                     g.metadata = self.session.status();
                 }
-                // 数据源出问题时也开一个短突发窗口，尽快恢复
-                self.burst_until.store(now_ms() + 2000, Ordering::Relaxed);
+                self.retry_ms.store(
+                    failures.delay(self.config.poll_interval_ms),
+                    Ordering::Relaxed,
+                );
+            } else {
+                failures.update(None);
+                self.retry_ms.store(0, Ordering::Relaxed);
             }
             // 状态**变化**就推一条 status（含音频源从 idle→preparing→running 这类迁移）。
             // 指纹用序列化后的 sources：每秒一次的小字符串比较，代价可忽略。
@@ -484,33 +693,46 @@ impl MediaBridge {
             if changed {
                 let _ = self.events.send(Event::Status { status });
             }
-            let wait = self.effective_poll_ms().clamp(50, 10_000);
+            let wait = self.effective_poll_ms().clamp(50, 120_000);
             tokio::time::sleep(Duration::from_millis(wait)).await;
         }
     }
 
     /// 取一次快照并把差异同步到状态 + 事件流。
     pub async fn poll_once(&self) -> Result<()> {
-        let raw = self.session.snapshot().await?;
-        self.apply(raw).await;
-        Ok(())
+        self.poll_raw().await.map(|_| ())
+    }
+
+    async fn poll_raw(&self) -> Result<NowPlaying> {
+        let _guard = self.apply_lock.lock().await;
+        let mut raw = self.session.snapshot().await?;
+        self.apply_inner(&mut raw);
+        Ok(raw.now)
     }
 
     /// 应用一次平台快照（串行化：见 `apply_lock` 的说明）。
+    #[cfg(test)]
     async fn apply(&self, mut raw: RawNowPlaying) {
         let _guard = self.apply_lock.lock().await;
-        self.apply_inner(&mut raw).await;
+        self.apply_inner(&mut raw);
     }
 
-    async fn apply_inner(&self, raw: &mut RawNowPlaying) {
-        let now_ms_value = now_ms();
-
+    fn apply_inner(&self, raw: &mut RawNowPlaying) {
         // 0) 播放器没给封面、但拿得到本地文件路径 → 试一次内嵌封面（`embedded` feature）。
         //    每首只试一次：解析音频文件不便宜，不能每秒做。
         #[cfg(feature = "embedded")]
         if raw.artwork_raw.is_none() {
-            let track_id = raw.now.track.as_ref().map(|t| t.id.clone()).unwrap_or_default();
-            let path = raw.now.track.as_ref().and_then(|t| t.source.file_path.clone());
+            let track_id = raw
+                .now
+                .track
+                .as_ref()
+                .map(|t| t.id.clone())
+                .unwrap_or_default();
+            let path = raw
+                .now
+                .track
+                .as_ref()
+                .and_then(|t| t.source.file_path.clone());
             if let Some(path) = path
                 && !track_id.is_empty()
                 && self
@@ -539,22 +761,27 @@ impl MediaBridge {
         //    事件本身压后发 —— 消费端先知道「换曲了」，再收到「封面到了」，顺序更自然。
         let mut artwork_event: Option<Artwork> = None;
         if let Some(art) = raw.artwork_raw.take() {
-            match self
-                .artwork
-                .store(&art.key, art.mime_hint.as_deref(), &art.bytes, art.origin, art.source_url)
-            {
+            match self.artwork.store(
+                &art.key,
+                art.mime_hint.as_deref(),
+                &art.bytes,
+                art.origin,
+                art.source_url,
+            ) {
                 Ok(cached) => {
-                    let changed = self
-                        .state
-                        .read()
-                        .ok()
-                        .and_then(|g| g.now.track.as_ref()?.artwork.as_ref().map(|a| a.key.clone()))
-                        != Some(cached.key.clone());
+                    let changed = self.state.read().ok().and_then(|g| {
+                        g.now
+                            .track
+                            .as_ref()?
+                            .artwork
+                            .as_ref()
+                            .map(|a| a.path.clone())
+                    }) != Some(cached.path.clone());
                     if let Some(t) = raw.now.track.as_mut() {
                         t.artwork = Some(self.decorate_artwork(cached.clone()));
                     }
                     if changed {
-                        artwork_event = Some(cached);
+                        artwork_event = Some(self.decorate_artwork(cached));
                     }
                 }
                 Err(e) => {
@@ -579,22 +806,12 @@ impl MediaBridge {
                     None
                 }
             })
+            && (prev.origin != crate::types::ArtworkOrigin::Remote
+                || raw.artwork_url.is_none()
+                || raw.artwork_url == prev.source_url)
             && let Some(t) = raw.now.track.as_mut()
         {
             t.artwork = Some(prev);
-        }
-
-        // 2) 远端封面（只在没有字节、但有 URL 时尝试）
-        #[cfg(feature = "online")]
-        if raw.artwork_raw.is_none()
-            && let Some(url) = raw
-                .now
-                .track
-                .as_ref()
-                .and_then(|t| t.source.url.clone())
-        {
-            self.fetch_remote_artwork(&url, raw.now.track.as_ref().map(|t| t.id.clone()).unwrap_or_default())
-                .await;
         }
 
         // 3) 歌词：本地部分**每一轮都解析**（带备忘，命中就是一次内存查找，不读盘）。
@@ -621,7 +838,11 @@ impl MediaBridge {
                 // 只有同一首才沿用，避免把上一首的歌词挂到新曲目上
                 let same = now.track.as_ref().map(|t| t.id.clone())
                     == raw.now.track.as_ref().map(|t| t.id.clone());
-                if same { now.track.as_ref().and_then(|t| t.lyrics.clone()) } else { None }
+                if same {
+                    now.track.as_ref().and_then(|t| t.lyrics.clone())
+                } else {
+                    None
+                }
             })
             && let Some(tr) = raw.now.track.as_mut()
         {
@@ -631,7 +852,12 @@ impl MediaBridge {
         }
 
         // 4) 本地没有才考虑在线：同一首只发起一次（标记在 apply 锁内更新，不会重复发起）
-        let track_id = raw.now.track.as_ref().map(|t| t.id.clone()).unwrap_or_default();
+        let track_id = raw
+            .now
+            .track
+            .as_ref()
+            .map(|t| t.id.clone())
+            .unwrap_or_default();
         if !has_lyrics
             && !track_id.is_empty()
             && self.lyrics.online_enabled()
@@ -655,7 +881,9 @@ impl MediaBridge {
         let mut emit_track = false;
         let mut emit_playback = false;
         {
-            let Ok(mut g) = self.state.write() else { return };
+            let Ok(mut g) = self.state.write() else {
+                return;
+            };
             g.polls += 1;
             let prev_has_media = g.now.has_media;
             let prev_id = g.last_track_id.clone();
@@ -664,21 +892,14 @@ impl MediaBridge {
             if track_id != prev_id {
                 emit_track = true;
                 g.last_track_id = track_id.clone();
-                g.last_position_ms = raw.now.playback.position_ms;
-                g.last_position_at_ms = now_ms_value;
             } else if prev_has_media != raw.has_media() {
                 emit_track = true;
             }
 
             // 播放态变化：只比「有意义的字段」，位置仅在跳变超阈值时才算
-            let expected = if prev_pb.state.is_playing() && g.last_position_at_ms > 0 {
-                let elapsed = now_ms_value.saturating_sub(g.last_position_at_ms) as i64;
-                prev_pb.position_ms as i64 + elapsed
-            } else {
-                prev_pb.position_ms as i64
-            };
-            let actual = raw.now.playback.position_ms as i64;
-            let jumped = (actual - expected).abs() > POSITION_JUMP_MS;
+            let expected = prev_pb.position_at(raw.now.playback.updated_at_ms);
+            let jumped = track_id == prev_id
+                && raw.now.playback.position_ms.abs_diff(expected) > POSITION_JUMP_MS;
             if raw.now.playback.state != prev_pb.state
                 || raw.now.playback.loop_mode != prev_pb.loop_mode
                 || raw.now.playback.shuffle != prev_pb.shuffle
@@ -689,19 +910,23 @@ impl MediaBridge {
                 || jumped
             {
                 emit_playback = true;
-                g.last_position_ms = raw.now.playback.position_ms;
-                g.last_position_at_ms = now_ms_value;
             }
 
             g.metadata = self.session.status();
             g.now = raw.now.clone();
+            #[cfg(feature = "online")]
+            self.schedule_cover(&mut g, raw.artwork_url.as_deref());
         }
 
         if emit_track {
-            let _ = self.events.send(Event::Track { now: self.snapshot_at_now() });
+            let _ = self.events.send(Event::Track {
+                now: self.snapshot_at_now(),
+            });
         }
         if emit_playback {
-            let _ = self.events.send(Event::Playback { now: self.snapshot_at_now() });
+            let _ = self.events.send(Event::Playback {
+                now: self.snapshot_at_now(),
+            });
         }
         if let Some(artwork) = artwork_event {
             let _ = self.events.send(Event::Artwork { artwork });
@@ -711,7 +936,12 @@ impl MediaBridge {
     /// 给封面补上「HTTP 相对地址」（开了 HTTP 服务时）。
     fn decorate_artwork(&self, mut art: Artwork) -> Artwork {
         if let Some(base) = &self.config.artwork_http_path {
-            let v = art.key.as_bytes().first().map(|b| *b as u32).unwrap_or(0);
+            let v = art
+                .path
+                .as_deref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .unwrap_or("cover");
             art.http_path = Some(format!("{base}?v={v}"));
         }
         art
@@ -753,28 +983,78 @@ impl MediaBridge {
         }
     }
 
-    /// 远端封面下载（需要 `online` feature）。
+    /// 下载不占用 apply 锁。切歌或 URL 改变时撤销旧任务，迟到的结果不能覆盖新图。
     #[cfg(feature = "online")]
-    async fn fetch_remote_artwork(&self, url: &str, track_id: String) {
-        let url = url.to_string();
-        let url_for_fetch = url.clone();
-        let fetched = tokio::task::spawn_blocking(move || fetch_url_blocking(&url_for_fetch))
-            .await
-            .ok()
-            .flatten();
-        let Some((bytes, mime)) = fetched else { return };
-        match self.artwork.store(&track_id, mime.as_deref(), &bytes, crate::types::ArtworkOrigin::Remote, Some(url)) {
-            Ok(cached) => {
-                if let Ok(mut g) = self.state.write()
-                    && let Some(t) = g.now.track.as_mut()
-                    && t.id == track_id
-                {
-                    t.artwork = Some(self.decorate_artwork(cached.clone()));
-                }
-                let _ = self.events.send(Event::Artwork { artwork: cached });
-            }
-            Err(e) => self.emit_error("artwork", &e),
+    fn schedule_cover(&self, state: &mut State, url: Option<&str>) {
+        let request = state
+            .now
+            .track
+            .as_ref()
+            .filter(|t| self.config.artwork_online && t.artwork.is_none() && !t.id.is_empty())
+            .zip(url.filter(|u| u.starts_with("https://") || u.starts_with("http://")));
+        if let Some((track, url)) = request
+            && state.remote.as_ref().is_some_and(|r| {
+                r.track_id == track.id
+                    && r.url == url
+                    && (!r.task.is_finished() || r.started.elapsed() < Duration::from_secs(60))
+            })
+        {
+            return;
         }
+        state.remote = None;
+        let Some((track, requested_url)) = request else {
+            return;
+        };
+        let id = track.id.clone();
+        let url = requested_url.to_owned();
+        let weak = self.weak.clone();
+        let task = tokio::spawn(async move {
+            let address = url.clone();
+            let result = tokio::task::spawn_blocking(move || fetch_url_blocking(&address)).await;
+            let Ok(Some((bytes, mime))) = result else {
+                return;
+            };
+            let Some(bridge) = weak.upgrade() else { return };
+            let _guard = bridge.apply_lock.lock().await;
+            let Ok(mut g) = bridge.state.write() else {
+                return;
+            };
+            if !g
+                .remote
+                .as_ref()
+                .is_some_and(|r| r.task.id() == tokio::task::id())
+            {
+                return;
+            }
+            let Some(t) = g
+                .now
+                .track
+                .as_mut()
+                .filter(|t| t.id == id && t.artwork.is_none())
+            else {
+                return;
+            };
+            match bridge.artwork.store(
+                &id,
+                mime.as_deref(),
+                &bytes,
+                crate::types::ArtworkOrigin::Remote,
+                Some(url),
+            ) {
+                Ok(art) => {
+                    let artwork = bridge.decorate_artwork(art);
+                    t.artwork = Some(artwork.clone());
+                    let _ = bridge.events.send(Event::Artwork { artwork });
+                }
+                Err(e) => bridge.emit_error("artwork", &e),
+            }
+        });
+        state.remote = Some(CoverRequest {
+            track_id: track.id.clone(),
+            url: requested_url.to_owned(),
+            started: tokio::time::Instant::now(),
+            task,
+        });
     }
 
     fn emit_error(&self, source: &str, err: &BridgeError) {
@@ -785,9 +1065,36 @@ impl MediaBridge {
         });
     }
 
+    /// 单次导出命令等待已经发起的下载。常驻轮询和控制请求无需等待。
+    #[cfg(feature = "online")]
+    pub async fn wait_for_artwork(&self) {
+        let pending = || {
+            self.state.read().ok().and_then(|g| {
+                let task = &g.remote.as_ref()?.task;
+                (!task.is_finished()).then(|| task.id())
+            })
+        };
+        if let Some(id) = pending() {
+            let _ = tokio::time::timeout(Duration::from_secs(9), async {
+                while pending() == Some(id) {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await;
+        }
+    }
+
     /// 读一张封面的字节（HTTP 路由用）。
     pub fn artwork_bytes(&self) -> Option<(Vec<u8>, String)> {
-        let art = self.artwork.current()?;
+        let art = self
+            .state
+            .read()
+            .ok()?
+            .now
+            .track
+            .as_ref()?
+            .artwork
+            .clone()?;
         let path = art.path?;
         let bytes = std::fs::read(path).ok()?;
         Some((bytes, art.mime))
@@ -800,6 +1107,15 @@ impl MediaBridge {
 
     /// 清掉封面缓存。
     pub fn clear_artwork(&self) {
+        if let Ok(mut g) = self.state.write() {
+            if let Some(t) = g.now.track.as_mut() {
+                t.artwork = None;
+            }
+            #[cfg(feature = "online")]
+            {
+                g.remote = None;
+            }
+        }
         self.artwork.clear();
     }
 
@@ -821,14 +1137,22 @@ impl MediaBridge {
                 layout.buffers,
                 layout.channels,
                 layout.bytes,
-                if layout.non_interleaved { "（非交错）" } else { "（交错）" }
+                if layout.non_interleaved {
+                    "（非交错）"
+                } else {
+                    "（交错）"
+                }
             ));
         }
         let ls = self.lyrics.status();
         out.push(format!(
             "歌词：本地 {}　在线 {}",
             ls.local_sources.join("/"),
-            if ls.online_enabled { "已启用（LRCLIB）" } else { "未启用" }
+            if ls.online_enabled {
+                "已启用（LRCLIB）"
+            } else {
+                "未启用"
+            }
         ));
         out
     }
@@ -837,11 +1161,6 @@ impl MediaBridge {
 /// 阻塞式 GET（只在 `online` feature 下编译；调用方负责丢进阻塞线程池）。
 #[cfg(feature = "online")]
 fn fetch_url_blocking(url: &str) -> Option<(Vec<u8>, Option<String>)> {
-    // 本地文件地址直接读盘（Linux MPRIS 常见）
-    if let Some(path) = url.strip_prefix("file://") {
-        let bytes = std::fs::read(path).ok()?;
-        return Some((bytes, None));
-    }
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return None;
     }
@@ -856,7 +1175,12 @@ fn fetch_url_blocking(url: &str) -> Option<(Vec<u8>, Option<String>)> {
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    let bytes = resp.body_mut().read_to_vec().ok()?;
+    let bytes = resp
+        .body_mut()
+        .with_config()
+        .limit(crate::artwork::MAX_COVER_BYTES)
+        .read_to_vec()
+        .ok()?;
     if bytes.is_empty() {
         return None;
     }
@@ -882,7 +1206,10 @@ mod tests {
             provider: Provider::Mock,
             mock: MockConfig::default(),
             cache_dir: Some(dir),
-            audio: AudioConfig { enabled: false, ..Default::default() },
+            audio: AudioConfig {
+                enabled: false,
+                ..Default::default()
+            },
             lyrics_online: false,
             ..Default::default()
         };
@@ -929,9 +1256,19 @@ mod tests {
         b.poll_once().await.unwrap();
         let report = b.control(TransportCommand::Pause).await.unwrap();
         assert!(report.outcome.applied);
-        assert_eq!(report.now.playback.state, crate::types::PlaybackState::Paused);
-        let report = b.control(TransportCommand::SeekBy { delta_ms: 60_000 }).await.unwrap();
-        assert!(report.outcome.applied, "seek-by 应生效：{:?}", report.outcome);
+        assert_eq!(
+            report.now.playback.state,
+            crate::types::PlaybackState::Paused
+        );
+        let report = b
+            .control(TransportCommand::SeekBy { delta_ms: 60_000 })
+            .await
+            .unwrap();
+        assert!(
+            report.outcome.applied,
+            "seek-by 应生效：{:?}",
+            report.outcome
+        );
         assert!(report.now.playback.position_ms > 50_000);
     }
 
@@ -940,14 +1277,21 @@ mod tests {
         let b = mock_bridge();
         b.poll_once().await.unwrap();
         let mut rx = b.subscribe();
-        b.control(TransportCommand::Seek { position_ms: 120_000 }).await.unwrap();
+        b.control(TransportCommand::Seek {
+            position_ms: 120_000,
+        })
+        .await
+        .unwrap();
         let mut saw_playback = false;
         while let Ok(e) = rx.try_recv() {
             if e.name() == "playback" {
                 saw_playback = true;
             }
         }
-        assert!(saw_playback, "seek 是外推解释不了的跳变，应发 playback 事件");
+        assert!(
+            saw_playback,
+            "seek 是外推解释不了的跳变，应发 playback 事件"
+        );
     }
 
     /// 回归：并发 apply 不能把已经拿到的歌词弄丢。
@@ -993,7 +1337,10 @@ mod tests {
     async fn concurrent_polls_never_drop_artwork() {
         let b = mock_bridge();
         b.poll_once().await.unwrap();
-        assert!(b.snapshot().track.and_then(|t| t.artwork).is_some(), "首轮就该有封面");
+        assert!(
+            b.snapshot().track.and_then(|t| t.artwork).is_some(),
+            "首轮就该有封面"
+        );
 
         let mut handles = Vec::new();
         for _ in 0..8 {
@@ -1053,5 +1400,171 @@ mod tests {
         let l = b.lyrics().expect("应命中缓存歌词");
         assert_eq!(l.source, "cache");
         assert_eq!(l.lines[0].text, "缓存里的歌词");
+    }
+    #[test]
+    fn repeated_errors_back_off_and_recovery_resets() {
+        let mut f = PollFailures::default();
+        assert!(f.update(Some("offline".into())));
+        assert_eq!(f.delay(1000), 1000);
+        assert!(!f.update(Some("offline".into())));
+        assert_eq!(f.delay(1000), 2000);
+        for _ in 0..20 {
+            f.update(Some("offline".into()));
+        }
+        assert_eq!(f.delay(1000), 64_000);
+        assert!(f.update(Some("different".into())));
+        f.update(None);
+        assert_eq!(f.delay(200), 200);
+        assert!(f.update(Some("offline".into())));
+    }
+
+    #[tokio::test]
+    async fn accepted_command_requires_a_matching_readback() {
+        let bridge = mock_bridge();
+        let before = bridge.refresh().await.unwrap();
+        for readback in [None, Some(&before)] {
+            let out = verify_outcome(
+                ControlOutcome::ok_effective("pause", "paused"),
+                &TransportCommand::Pause,
+                &before,
+                readback,
+            );
+            assert!(
+                out.accepted && !out.applied && out.effective.is_none() && out.reason.is_some()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn steady_playback_does_not_emit_seeks() {
+        use crate::types::PlaybackState;
+        for (state, rate) in [
+            (PlaybackState::Playing, 1.),
+            (PlaybackState::Playing, 2.),
+            (PlaybackState::Paused, 0.),
+        ] {
+            let b = mock_bridge();
+            let mut raw = b.session.snapshot().await.unwrap();
+            raw.artwork_raw = None;
+            raw.now.playback.state = state;
+            raw.now.playback.rate = rate;
+            raw.now.playback.updated_at_ms = 10_000;
+            b.apply(raw.clone()).await;
+            let mut events = b.subscribe();
+            for _ in 0..6 {
+                raw.now.playback.updated_at_ms += 3000;
+                raw.now.playback.position_ms += (rate * 3000.) as u64;
+                b.apply(raw.clone()).await;
+            }
+            assert!(events.try_recv().is_err());
+            raw.now.playback.position_ms += 10_000;
+            b.apply(raw).await;
+            assert!(matches!(events.try_recv(), Ok(Event::Playback { .. })));
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_bytes_update_http_version_and_track_without_picture_clears_it() {
+        let b = MediaBridge::new(BridgeConfig {
+            artwork_http_path: Some("/v1/artwork".into()),
+            ..mock_bridge().config().clone()
+        });
+        let mut raw = b.session.snapshot().await.unwrap();
+        b.apply(raw.clone()).await;
+        let old = b.snapshot().track.unwrap().artwork.unwrap();
+        let mut events = b.subscribe();
+        *raw.artwork_raw.as_mut().unwrap().bytes.last_mut().unwrap() ^= 1;
+        b.apply(raw.clone()).await;
+        let Event::Artwork { artwork } = events.try_recv().unwrap() else {
+            panic!("missing artwork")
+        };
+        assert_ne!(old.http_path, artwork.http_path);
+        assert_eq!(
+            b.artwork_bytes().unwrap().0,
+            raw.artwork_raw.take().unwrap().bytes
+        );
+        raw.now.track.as_mut().unwrap().id.push('2');
+        b.apply(raw).await;
+        assert!(b.artwork_bytes().is_none());
+    }
+
+    #[cfg(feature = "online")]
+    #[tokio::test]
+    async fn cover_download_is_deduplicated_and_cannot_overwrite_a_new_track() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::timeout;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/cover", listener.local_addr().unwrap());
+        let b = mock_bridge();
+        let mut raw = b.session.snapshot().await.unwrap();
+        let png = raw.artwork_raw.take().unwrap();
+        raw.now.track.as_mut().unwrap().source.url = Some(url.clone());
+        b.apply(raw.clone()).await;
+        assert!(
+            b.state.read().unwrap().remote.is_none(),
+            "media URL is not a cover"
+        );
+        raw.artwork_url = Some(url.clone());
+        let offline = MediaBridge::new(BridgeConfig {
+            artwork_online: false,
+            ..b.config().clone()
+        });
+        offline.apply(raw.clone()).await;
+        assert!(offline.state.read().unwrap().remote.is_none());
+        let local = mock_bridge();
+        let mut with_picture = raw.clone();
+        with_picture.artwork_raw = Some(png.clone());
+        local.apply(with_picture).await;
+        assert!(local.state.read().unwrap().remote.is_none());
+
+        let limit = Duration::from_secs(3);
+        let mut events = b.subscribe();
+        for change in [false, true] {
+            if change {
+                raw.now.track.as_mut().unwrap().id.push('2');
+                raw.artwork_url = Some(format!("{url}2"));
+            }
+            timeout(limit, b.apply(raw.clone())).await.unwrap();
+            let (mut stream, _) = timeout(limit, listener.accept()).await.unwrap().unwrap();
+            let mut buf = [0; 2048];
+            assert!(
+                timeout(limit, stream.read(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    > 0
+            );
+            let task = || b.state.read().unwrap().remote.as_ref().unwrap().task.id();
+            let first = task();
+            timeout(limit, b.apply(raw.clone())).await.unwrap();
+            assert_eq!(task(), first);
+            if change {
+                b.apply(RawNowPlaying::empty(now_ms())).await;
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                png.bytes.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&png.bytes).await.unwrap();
+            drop(stream);
+            if !change {
+                b.wait_for_artwork().await;
+                assert!(matches!(
+                    timeout(limit, events.recv()).await.unwrap().unwrap(),
+                    Event::Artwork { .. }
+                ));
+                assert!(b.snapshot().track.unwrap().artwork.is_some());
+                assert_eq!(b.artwork_bytes().unwrap().0, png.bytes);
+                b.apply(raw.clone()).await;
+                assert!(b.state.read().unwrap().remote.is_none());
+            } else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(b.artwork_bytes().is_none());
+                while let Ok(ev) = events.try_recv() {
+                    assert!(!matches!(ev, Event::Artwork { .. }));
+                }
+            }
+        }
     }
 }

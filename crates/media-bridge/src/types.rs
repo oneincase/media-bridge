@@ -454,7 +454,11 @@ impl NowPlaying {
 ///
 /// wire 形态：`{"action":"seek-by","deltaMs":-15000}` —— 动作名 kebab-case，字段 camelCase。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "action",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
 pub enum TransportCommand {
     Play,
     Pause,
@@ -464,18 +468,32 @@ pub enum TransportCommand {
     Next,
     Previous,
     /// 跳到绝对位置
-    Seek { position_ms: u64 },
+    Seek {
+        position_ms: u64,
+    },
     /// 相对位移：正数快进、负数快退
-    SeekBy { delta_ms: i64 },
+    SeekBy {
+        delta_ms: i64,
+    },
     /// 设定循环模式
-    SetLoop { mode: LoopMode },
+    SetLoop {
+        mode: LoopMode,
+    },
     /// 循环模式按 关→列表→单曲→关 轮转
     CycleLoop,
-    SetShuffle { on: bool },
+    SetShuffle {
+        on: bool,
+    },
     ToggleShuffle,
-    SetVolume { volume: f64 },
-    SetMute { muted: bool },
-    SetRate { rate: f64 },
+    SetVolume {
+        volume: f64,
+    },
+    SetMute {
+        muted: bool,
+    },
+    SetRate {
+        rate: f64,
+    },
 }
 
 impl TransportCommand {
@@ -526,7 +544,10 @@ impl TransportCommand {
 pub struct ControlOutcome {
     /// 命令名
     pub action: String,
-    /// 是否真的发出去了
+    /// 后端是否接受了命令。服务层进一步回读确认 applied。
+    #[serde(default)]
+    pub accepted: bool,
+    /// 服务回执中仅当回读确认目标状态时为真。
     pub applied: bool,
     /// 未生效的原因（能力不支持 / 播放器拒绝 / 没媒体）
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -538,15 +559,33 @@ pub struct ControlOutcome {
 
 impl ControlOutcome {
     pub fn ok(action: &str) -> Self {
-        Self { action: action.into(), applied: true, reason: None, effective: None }
+        Self {
+            action: action.into(),
+            accepted: true,
+            applied: true,
+            reason: None,
+            effective: None,
+        }
     }
 
     pub fn ok_effective(action: &str, effective: impl Into<String>) -> Self {
-        Self { action: action.into(), applied: true, reason: None, effective: Some(effective.into()) }
+        Self {
+            action: action.into(),
+            accepted: true,
+            applied: true,
+            reason: None,
+            effective: Some(effective.into()),
+        }
     }
 
     pub fn rejected(action: &str, reason: impl Into<String>) -> Self {
-        Self { action: action.into(), applied: false, reason: Some(reason.into()), effective: None }
+        Self {
+            action: action.into(),
+            accepted: false,
+            applied: false,
+            reason: Some(reason.into()),
+            effective: None,
+        }
     }
 }
 
@@ -582,7 +621,11 @@ pub struct SourceStatus {
 
 impl SourceStatus {
     pub fn new(name: &str, state: SourceState, hint: impl Into<String>) -> Self {
-        Self { name: name.into(), state, hint: hint.into() }
+        Self {
+            name: name.into(),
+            state,
+            hint: hint.into(),
+        }
     }
 }
 
@@ -683,9 +726,18 @@ mod tests {
             synced: true,
             offset_ms: 0,
             lines: vec![
-                LrcLine { t_ms: 1_000, text: "a".into() },
-                LrcLine { t_ms: 5_000, text: "b".into() },
-                LrcLine { t_ms: 9_000, text: "c".into() },
+                LrcLine {
+                    t_ms: 1_000,
+                    text: "a".into(),
+                },
+                LrcLine {
+                    t_ms: 5_000,
+                    text: "b".into(),
+                },
+                LrcLine {
+                    t_ms: 9_000,
+                    text: "c".into(),
+                },
             ],
             track_key: "k".into(),
             raw: None,
@@ -704,13 +756,19 @@ mod tests {
         let back: TransportCommand = serde_json::from_str(&j).unwrap();
         assert_eq!(back, TransportCommand::SeekBy { delta_ms: -15_000 });
 
-        let j = serde_json::to_string(&TransportCommand::SetLoop { mode: LoopMode::Track }).unwrap();
+        let j = serde_json::to_string(&TransportCommand::SetLoop {
+            mode: LoopMode::Track,
+        })
+        .unwrap();
         assert_eq!(j, r#"{"action":"set-loop","mode":"track"}"#);
     }
 
     #[test]
     fn capability_gate_uses_the_declared_bits() {
-        let caps = Capabilities { next: true,..Capabilities::NONE };
+        let caps = Capabilities {
+            next: true,
+            ..Capabilities::NONE
+        };
         let gate = TransportCommand::Next.required_capability().unwrap();
         assert!(gate(&caps));
         let gate = TransportCommand::Previous.required_capability().unwrap();

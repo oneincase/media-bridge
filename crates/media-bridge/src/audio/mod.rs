@@ -31,14 +31,14 @@ use std::thread::JoinHandle;
 
 use crate::error::Result;
 use crate::spectrum::SpectrumAnalyzer;
-use crate::types::{SourceState, SourceStatus, SpectrumFrame, SPECTRUM_BANDS};
+use crate::types::{SPECTRUM_BANDS, SourceState, SourceStatus, SpectrumFrame};
 use crate::util::now_ms;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "audio", target_os = "linux"))]
 mod linux;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "audio", target_os = "macos"))]
 mod macos;
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "audio", target_os = "windows"))]
 mod windows;
 
 /// 对外统一的输出采样率（单声道 f32）。
@@ -77,7 +77,7 @@ pub struct AudioConfig {
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: cfg!(feature = "audio"),
             fps: 20,
             pcm: false,
             pcm_chunk: 8192,
@@ -146,16 +146,21 @@ impl SampleRing {
 
     /// 取最近 `n` 个样本（不足时用 0 补齐，按时间顺序）。
     pub fn tail(&self, n: usize, out: &mut Vec<f32>) {
+        self.tail_at(self.total_written(), n, out);
+    }
+
+    // 计算增量和取样共用同一个写游标，避免并发写入把取样窗口向前推。
+    fn tail_at(&self, total: usize, n: usize, out: &mut Vec<f32>) {
         out.clear();
-        let total = self.total_written();
+        let keep = n.min(self.slots.len());
         if total == 0 || n == 0 {
             out.resize(n, 0.0);
             return;
         }
         let mask = self.mask();
-        let start = total.saturating_sub(n);
+        let start = total.saturating_sub(keep);
         // 还没写满 n 个：前面补零（保持「末尾是最新」的语义）
-        let pad = n.saturating_sub(total);
+        let pad = n.saturating_sub(total.min(keep));
         out.resize(pad, 0.0);
         for i in start..total {
             let bits = self.slots[i & mask].load(Ordering::Relaxed);
@@ -268,6 +273,7 @@ pub(crate) struct CaptureShared {
     pub(crate) config: AudioConfig,
 }
 
+#[cfg_attr(not(feature = "audio"), allow(dead_code))]
 impl CaptureShared {
     fn new(config: AudioConfig) -> Self {
         Self {
@@ -286,12 +292,20 @@ impl CaptureShared {
     }
 
     /// 记录一次回调看到的缓冲区布局（**实时线程调用**：只做原子存储）。
-    pub(crate) fn record_layout(&self, buffers: u32, channels: u32, bytes: u32, non_interleaved: bool) {
+    pub(crate) fn record_layout(
+        &self,
+        buffers: u32,
+        channels: u32,
+        bytes: u32,
+        non_interleaved: bool,
+    ) {
         self.layout.callbacks.fetch_add(1, Ordering::Relaxed);
         self.layout.buffers.store(buffers, Ordering::Relaxed);
         self.layout.channels.store(channels, Ordering::Relaxed);
         self.layout.bytes.store(bytes, Ordering::Relaxed);
-        self.layout.non_interleaved.store(non_interleaved, Ordering::Relaxed);
+        self.layout
+            .non_interleaved
+            .store(non_interleaved, Ordering::Relaxed);
     }
 
     /// 读回调布局快照。
@@ -376,8 +390,7 @@ pub struct AudioCapture {
 
 impl AudioCapture {
     pub fn new(config: AudioConfig) -> Arc<Self> {
-        let pcm_tx = config
-            .pcm
+        let pcm_tx = (cfg!(feature = "audio") && config.enabled && config.pcm)
             .then(|| tokio::sync::broadcast::channel::<PcmChunk>(8).0);
         Arc::new(Self {
             frame: RwLock::new(SpectrumFrame::silent(now_ms(), OUTPUT_RATE)),
@@ -390,7 +403,10 @@ impl AudioCapture {
 
     /// 最新一帧频谱（未启动/无数据时是全 0）。
     pub fn frame(&self) -> SpectrumFrame {
-        self.frame.read().map(|g| g.clone()).unwrap_or_else(|_| SpectrumFrame::silent(now_ms(), OUTPUT_RATE))
+        self.frame
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| SpectrumFrame::silent(now_ms(), OUTPUT_RATE))
     }
 
     pub fn status(&self) -> SourceStatus {
@@ -413,31 +429,46 @@ impl AudioCapture {
 
     /// 启动采集（幂等）。失败不 panic：只把状态改成不可用，频谱继续出静音帧。
     pub fn start(self: &Arc<Self>) -> Result<()> {
+        if !cfg!(feature = "audio") {
+            self.shared
+                .set_state(SourceState::Unavailable, "未编译 audio 功能");
+            return Ok(());
+        }
         if self.started.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
         if !self.shared.config.enabled {
-            self.shared.set_state(SourceState::Unavailable, "采集已被配置关闭（--no-audio）");
+            self.shared
+                .set_state(SourceState::Unavailable, "采集已被配置关闭（--no-audio）");
             return Ok(());
         }
         // 支持 stop() 之后再次 start()（宿主的设置开关 / 看门狗重启）：
         // stop 会置位 stopping 并 join 掉旧泵，这里复位让新后端/新泵能跑
         self.shared.stop.store(false, Ordering::Relaxed);
-        // 频谱泵先跑起来：即使后端启动失败，也有稳定的静音帧输出
+        // 后端产生首批样本前先启动泵。
         self.spawn_pump();
-        #[cfg(target_os = "macos")]
+        #[cfg(test)]
+        if self.shared.config.device.as_deref() == Some("test:pcm") {
+            self.shared.push(&[0.25; 320], OUTPUT_RATE);
+            return Ok(());
+        }
+        #[cfg(all(feature = "audio", target_os = "macos"))]
         let started = macos::start(self.shared.clone());
-        #[cfg(target_os = "windows")]
+        #[cfg(all(feature = "audio", target_os = "windows"))]
         let started = windows::start(self.shared.clone());
-        #[cfg(target_os = "linux")]
+        #[cfg(all(feature = "audio", target_os = "linux"))]
         let started = linux::start(self.shared.clone());
-        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        #[cfg(not(all(
+            feature = "audio",
+            any(target_os = "macos", target_os = "windows", target_os = "linux")
+        )))]
         let started: Result<()> = {
             self.shared
                 .set_state(SourceState::Unavailable, "当前平台不支持系统音频采集");
             Ok(())
         };
         if let Err(e) = &started {
+            self.stop();
             self.shared
                 .set_state(SourceState::Unavailable, format!("采集启动失败：{e}"));
         }
@@ -457,7 +488,10 @@ impl AudioCapture {
     /// 起 20fps 的频谱泵：读环 → 降采样 → FFT → 出帧 →（可选）广播 PCM。
     fn spawn_pump(self: &Arc<Self>) {
         let me = Arc::clone(self);
-        let fps = self.shared.config.fps.clamp(1, 120);
+        // 低帧率时也要及时消费 PCM，避免每次只拿到覆盖后的最后一截。
+        let min_fps = if self.pcm_tx.is_some() { 10 } else { 1 };
+        let fps = self.shared.config.fps.clamp(min_fps, 120);
+        let initial_total = self.shared.ring.total_written();
         let interval = std::time::Duration::from_millis((1000 / fps) as u64);
         let handle = std::thread::Builder::new()
             .name("media-bridge-spectrum".to_string())
@@ -470,7 +504,7 @@ impl AudioCapture {
                 let mut down: Option<Downsampler> = None;
                 let mut down_out: Vec<f32> = Vec::with_capacity(RING_CAPACITY);
                 let mut last_input_rate = 0u32;
-                let mut last_total = 0usize;
+                let mut last_total = initial_total;
                 let mut idle_since = now_ms();
                 while !me.shared.is_stopping() {
                     let total = me.shared.ring.total_written();
@@ -511,7 +545,11 @@ impl AudioCapture {
                     down_out.clear();
                     {
                         let fresh_n = new_samples.min(RING_CAPACITY / 2);
-                        me.shared.ring.tail(fresh_n, &mut fresh);
+                        me.shared.ring.tail_at(total, fresh_n, &mut fresh);
+                        if me.shared.ring.total_written().saturating_sub(total - fresh_n) > RING_CAPACITY {
+                            // 读取期间发生覆盖，丢弃这一批，下一轮从新窗口恢复。
+                            continue;
+                        }
                         let downs = down.as_mut().expect("downsampler 已初始化");
                         downs.push(&fresh, &mut down_out);
                     }
@@ -585,6 +623,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sampled_cursor_is_stable_between_writes() {
+        let ring = SampleRing::new(64);
+        ring.push(&[1., 2.]);
+        let end = ring.total_written();
+        ring.push(&[3., 4.]);
+        let mut out = vec![];
+        ring.tail_at(end, end, &mut out);
+        assert_eq!(out, [1., 2.]);
+        ring.tail_at(ring.total_written(), 2, &mut out);
+        assert_eq!(out, [3., 4.]);
+    }
+
+    #[cfg(not(feature = "audio"))]
+    #[test]
+    fn no_audio_feature_never_starts_a_device() {
+        let cap = AudioCapture::new(AudioConfig {
+            enabled: true,
+            pcm: true,
+            ..Default::default()
+        });
+        cap.start().unwrap();
+        assert!(!cap.is_started());
+        assert!(cap.subscribe_pcm().is_none());
+        assert!(cap.pump.read().unwrap().is_none());
+    }
+
+    #[test]
     fn ring_keeps_latest_samples_in_order() {
         let ring = SampleRing::new(8);
         ring.push(&[1.0, 2.0, 3.0]);
@@ -629,7 +694,10 @@ mod tests {
             "48k→16k 的 1 秒应约等于 16000 个样本，实际 {}",
             out.len()
         );
-        assert!(out.iter().all(|v| (*v - 0.5).abs() < 1e-6), "直流分量应被保留");
+        assert!(
+            out.iter().all(|v| (*v - 0.5).abs() < 1e-6),
+            "直流分量应被保留"
+        );
     }
 
     #[test]
@@ -671,7 +739,12 @@ mod tests {
         d.push(&sig, &mut out);
         let (bands, stats) = crate::spectrum::analyze_once(&out);
         assert!(stats.rms > 0.5, "正弦 RMS 应约 0.7，实际 {}", stats.rms);
-        let max_band = bands.iter().enumerate().max_by_key(|(_, v)| **v).map(|(i, _)| i).unwrap();
+        let max_band = bands
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, v)| **v)
+            .map(|(i, _)| i)
+            .unwrap();
         // 1kHz@16k → bin 128 → 二次分箱约第 26 段
         assert!(
             (24..=29).contains(&max_band),
@@ -681,7 +754,10 @@ mod tests {
 
     #[test]
     fn capture_is_lazy_and_disabled_config_reports_unavailable() {
-        let cap = AudioCapture::new(AudioConfig { enabled: false, ..Default::default() });
+        let cap = AudioCapture::new(AudioConfig {
+            enabled: false,
+            ..Default::default()
+        });
         assert!(!cap.is_started());
         cap.start().unwrap();
         assert_eq!(cap.status().state, SourceState::Unavailable);

@@ -103,10 +103,8 @@ fn probe_mediaremote() -> bool {
     use std::ffi::c_void;
 
     println!("== 1. MediaRemote（dlopen + block 回调）==");
-    let path = CString::new(
-        "/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote",
-    )
-    .unwrap();
+    let path = CString::new("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote")
+        .unwrap();
     let handle = unsafe { dlopen(path.as_ptr(), RTLD_NOW) };
     if handle.is_null() {
         println!("  ❌ dlopen 失败（该框架在本机不可用）");
@@ -177,17 +175,33 @@ fn probe_mediaremote() -> bool {
             }
             let is_bool = unsafe { CFGetTypeID(v) == CFBooleanGetTypeID() };
             if is_bool {
-                println!("    {name} = <bool {}>", unsafe { CFBooleanGetValue(v) } != 0);
+                println!(
+                    "    {name} = <bool {}>",
+                    unsafe { CFBooleanGetValue(v) } != 0
+                );
                 continue;
             }
             let mut buf = [0i8; 256];
-            let ok = unsafe { CFStringGetCString(v, buf.as_mut_ptr(), buf.len() as isize, K_CF_STRING_ENCODING_UTF8) };
+            let ok = unsafe {
+                CFStringGetCString(
+                    v,
+                    buf.as_mut_ptr(),
+                    buf.len() as isize,
+                    K_CF_STRING_ENCODING_UTF8,
+                )
+            };
             if ok {
                 let s = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy();
-                let shown = if s.len() > 60 { format!("{}…", &s[..60.min(s.len())]) } else { s.into_owned() };
+                let shown = if s.len() > 60 {
+                    format!("{}…", &s[..60.min(s.len())])
+                } else {
+                    s.into_owned()
+                };
                 println!("    {name} = {shown}");
             } else {
-                println!("    {name} = <{} 字节的非字符串值>", unsafe { CFGetTypeID(v) });
+                println!("    {name} = <{} 字节的非字符串值>", unsafe {
+                    CFGetTypeID(v)
+                });
             }
         }
         unsafe { dispatch_semaphore_signal(sem_addr as *mut c_void) };
@@ -255,7 +269,8 @@ fn probe_tap() -> bool {
             let nsstring_cls = AnyClass::get(c"NSString").expect("NSString");
             let empty: *mut AnyObject = msg_send![nsarray_cls, array];
             let alloc: *mut AnyObject = msg_send![tap_cls, alloc];
-            let tap: *mut AnyObject = msg_send![alloc, initStereoGlobalTapButExcludeProcesses: empty];
+            let tap: *mut AnyObject =
+                msg_send![alloc, initStereoGlobalTapButExcludeProcesses: empty];
             if tap.is_null() {
                 println!("  ❌ initStereoGlobalTapButExcludeProcesses: 返回 nil");
                 return std::ptr::null_mut();
@@ -309,7 +324,9 @@ fn probe_tap() -> bool {
         let mut buf = [0i8; 256];
         let ok = CFStringGetCString(uid_ptr, buf.as_mut_ptr(), 256, K_CF_STRING_ENCODING_UTF8);
         let uid = if ok {
-            std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
+            std::ffi::CStr::from_ptr(buf.as_ptr())
+                .to_string_lossy()
+                .into_owned()
         } else {
             String::from("<解码失败>")
         };

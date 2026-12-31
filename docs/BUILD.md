@@ -8,6 +8,9 @@ Linux 用 MPRIS + PipeWire）——**同一份源码在不同平台上编译出�
 
 好消息是：**需要构建的组合没有想象中多**，而且 macOS 能把 x64/arm64 合成一个通用包。
 
+最低 Rust 版本为 **1.89**，默认和全部功能使用同一基线。CI 在该版本上检查全部功能并测试关闭默认功能的构建。
+本地运行 `bash scripts/verify.sh` 可验证三组测试及已安装目标的交叉编译。运行 `bash scripts/test-verify.sh` 可模拟测试失败、编译失败和产物重名警告并检查退出码。
+
 ## 1. 目标矩阵
 
 | 平台 | target triple | 是否必须 | 说明 |
@@ -193,20 +196,28 @@ Tauri 打包的 `.app` / `.msi` / `.deb` 也各自按平台产出 —— **不�
 也就是说：**本项目确实需要按平台构建，但这份工作可以完全交给 CI 矩阵**；
 消费方（Tauri / Node 插件）各自按自己的惯例拿对应产物即可。
 
-### 5b. macOS：helper 要先建（权限通道）
+### 5b. macOS helper 的构建与嵌入
 
-macOS 15.4 起 MediaRemote 只对「被授权」的进程返回数据，中间件必须借 `/usr/bin/perl`
-的身份去读（原理见 README 的「MediaRemote 权限通道」）。那个 helper 是个 cdylib，
-由 `crates/media-bridge/build.rs` **嵌进主二进制**（发布产物仍是单文件）。所以：
+本机执行 `cargo build --release` 即可。Cargo 先构建仅供宿主使用的
+`media-bridge-mac-helper-host`，主程序的 `build.rs` 从宿主构建目录的
+`deps/` 读取 `libmedia_bridge_mac_helper_host.dylib`。发布产物仍为单文件。
+
+工作区成员 `media-bridge-mac-helper` 负责独立动态库和单元测试。它和宿主构建依赖共用
+`crates/media-bridge-mac-helper/src/lib.rs`，使用不同的产物名。宿主包必须保持在
+`workspace.exclude` 内，避免 `cargo test --workspace` 又把它作为目标包构建。
+更新 helper 依赖时请同步检查两个 Cargo.toml。
+
+交叉编译时请先构建目标架构的独立动态库，再显式指定其绝对路径。例如在 Apple Silicon 上构建 Intel 切片：
 
 ```bash
-cargo build --release -p media-bridge-mac-helper   # 先
-cargo build --release                              # 后（build.rs 会找到并嵌入）
+target=x86_64-apple-darwin
+cargo build --locked --release -p media-bridge-mac-helper --target "$target"
+MB_MAC_HELPER_DYLIB="$PWD/target/$target/release/libmedia_bridge_mac_helper.dylib" \
+  cargo build --locked --release --target "$target"
 ```
 
-顺序反了**不会报错**，只是运行时退回「进程内直连」—— 在 macOS 15.4 以上读不到正在播放。
-判据：`media-bridge diagnose` 会打印当前走的是哪条通道。CI 的 darwin 任务已把两步都排好
-（两个 target 各建各自架构的 helper，通用二进制里每个切片嵌自己那一份）。
+CI 对两个切片逐一执行上述步骤。未指定路径时，交叉构建只在目标架构目录查找独立 helper。
+找不到时主程序保留直连回退，`diagnose` 可检查当前通道。
 
 ## 6. 为什么不能在别的平台上「顺带验证」
 

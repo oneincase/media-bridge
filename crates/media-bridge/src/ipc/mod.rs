@@ -47,12 +47,12 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::VERSION;
 use crate::audio::PcmChunk;
 use crate::error::BridgeError;
 use crate::service::{ControlReport, Event, MediaBridge};
 use crate::types::{NowPlaying, TransportCommand};
 use crate::util::now_ms;
-use crate::VERSION;
 
 /// 协议版本（破坏性变更时 +1）。
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -204,7 +204,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("spectrum", "最新 64 段频谱"),
     ("artwork", "当前封面（路径/MIME/可选 base64）"),
     ("lyrics", "当前歌词（可强制在线）"),
-    ("control", "传输控制：play/pause/play-pause/stop/next/previous/seek/seek-by/set-loop/cycle-loop/set-shuffle/toggle-shuffle"),
+    (
+        "control",
+        "传输控制：play/pause/play-pause/stop/next/previous/seek/seek-by/set-loop/cycle-loop/set-shuffle/toggle-shuffle",
+    ),
     ("refresh", "立刻重新轮询并返回新快照"),
     ("config", "生效中的配置"),
     ("subscribe", "设置本连接订阅的事件（含频谱）"),
@@ -330,6 +333,7 @@ async fn dispatch_inner(
                 "burstIntervalMs": cfg.burst_interval_ms,
                 "burstWindowMs": cfg.burst_window_ms,
                 "lyricsOnline": cfg.lyrics_online,
+                "artworkOnline": cfg.artwork_online,
                 "audio": {
                     "enabled": cfg.audio.enabled,
                     "fps": cfg.audio.fps,
@@ -356,10 +360,14 @@ async fn dispatch_inner(
                     ]
                 });
             let interval = req.u64_param("intervalMs");
-            subs.set(&events, interval);
-            if subs.wants("spectrum") {
+            let pcm = events.iter().any(|e| e == "pcm");
+            if pcm && bridge.subscribe_pcm().is_none() {
+                return Err(BridgeError::unavailable("PCM 需要启用 audio 和 --pcm"));
+            }
+            if pcm || events.iter().any(|e| e == "spectrum") {
                 bridge.ensure_audio()?;
             }
+            subs.set(&events, interval);
             Ok(json!({
                 "events": subs.list(),
                 "spectrumIntervalMs": subs.spectrum_interval(),
@@ -368,7 +376,11 @@ async fn dispatch_inner(
 
         other => Err(BridgeError::Protocol(format!(
             "未知方法 {other:?}（可用：{}）",
-            METHODS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")
+            METHODS
+                .iter()
+                .map(|(n, _)| *n)
+                .collect::<Vec<_>>()
+                .join(", ")
         ))),
     }
 }
@@ -409,12 +421,34 @@ pub fn pcm_to_value(chunk: &PcmChunk) -> Value {
     })
 }
 
+// 慢消费者允许丢失旧音频块，但不能因此永久退出。
+async fn next_pcm(rx: &mut tokio::sync::broadcast::Receiver<PcmChunk>) -> Option<PcmChunk> {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        match rx.recv().await {
+            Ok(chunk) => return Some(chunk),
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => return None,
+        }
+    }
+}
+
+async fn drain_writer(mut writer: tokio::task::JoinHandle<()>) {
+    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+        let _ = writer.await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::audio::AudioConfig;
-    use crate::platform::mock::MockConfig;
     use crate::platform::Provider;
+    use crate::platform::mock::MockConfig;
     use crate::service::BridgeConfig;
 
     fn bridge() -> Arc<MediaBridge> {
@@ -426,14 +460,66 @@ mod tests {
             provider: Provider::Mock,
             mock: MockConfig::default(),
             cache_dir: Some(dir),
-            audio: AudioConfig { enabled: false, ..Default::default() },
+            audio: AudioConfig {
+                enabled: false,
+                ..Default::default()
+            },
             lyrics_online: false,
             ..Default::default()
         })
     }
 
-    async fn call(b: &Arc<MediaBridge>, subs: &mut Subscriptions, method: &str, params: Value) -> Response {
+    async fn call(
+        b: &Arc<MediaBridge>,
+        subs: &mut Subscriptions,
+        method: &str,
+        params: Value,
+    ) -> Response {
         dispatch(b, subs, Request::new(method, params)).await
+    }
+
+    #[tokio::test]
+    async fn lagged_pcm_receiver_resumes_at_the_live_chunk() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(1);
+        for ts_ms in [1, 2] {
+            tx.send(PcmChunk {
+                samples: Arc::from([0.0]),
+                sample_rate: 16_000,
+                ts_ms,
+            })
+            .unwrap();
+        }
+        drop(tx);
+        assert_eq!(next_pcm(&mut rx).await.unwrap().ts_ms, 2);
+        assert!(next_pcm(&mut rx).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn pcm_rejection_preserves_previous_subscription() {
+        let mut subs = Subscriptions::defaults();
+        let r = call(&bridge(), &mut subs, "subscribe", json!({"events":["pcm"]})).await;
+        assert!(!r.ok);
+        assert!(subs.wants("track") && !subs.wants("pcm"));
+    }
+
+    #[cfg(feature = "audio")]
+    #[tokio::test]
+    async fn pcm_only_starts_pump_and_delivers_samples() {
+        let b = MediaBridge::new(BridgeConfig {
+            audio: AudioConfig {
+                pcm: true,
+                device: Some("test:pcm".into()),
+                ..Default::default()
+            },
+            ..bridge().config().clone()
+        });
+        let mut rx = b.subscribe_pcm().unwrap();
+        let mut subs = Subscriptions::none();
+        let r = call(&b, &mut subs, "subscribe", json!({"events":["pcm"]})).await;
+        assert!(r.ok && subs.wants("pcm") && !subs.wants("spectrum"));
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
+        b.stop();
+        assert_eq!(&*chunk.unwrap().unwrap().samples, &[0.25; 320]);
     }
 
     #[tokio::test]
@@ -468,9 +554,14 @@ mod tests {
         let r = call(&b, &mut subs, "now", json!({})).await;
         let v = r.result.unwrap();
         assert_eq!(v["hasMedia"], true);
-        assert!(v["track"]["title"].as_str().unwrap().len() > 0);
+        assert!(!v["track"]["title"].as_str().unwrap().is_empty());
         assert!(v["capabilities"]["play"].as_bool().unwrap());
-        assert!(v["track"]["artwork"]["path"].as_str().unwrap().ends_with(".png"));
+        assert!(
+            v["track"]["artwork"]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with(".png")
+        );
     }
 
     #[tokio::test]
@@ -495,7 +586,11 @@ mod tests {
         ] {
             let r = call(&b, &mut subs, "control", cmd.clone()).await;
             assert!(r.ok, "{cmd} 失败：{:?}", r.error);
-            assert_eq!(r.result.unwrap()["outcome"]["applied"], true, "{cmd} 未生效");
+            assert_eq!(
+                r.result.unwrap()["outcome"]["applied"],
+                true,
+                "{cmd} 未生效"
+            );
         }
     }
 
@@ -513,7 +608,13 @@ mod tests {
         let b = bridge();
         let mut subs = Subscriptions::defaults();
         assert!(subs.wants("track") && !subs.wants("spectrum"));
-        let r = call(&b, &mut subs, "subscribe", json!({"events": ["spectrum", "track"], "intervalMs": 50})).await;
+        let r = call(
+            &b,
+            &mut subs,
+            "subscribe",
+            json!({"events": ["spectrum", "track"], "intervalMs": 50}),
+        )
+        .await;
         assert!(r.ok);
         assert!(subs.wants("spectrum"));
         assert!(!subs.wants("playback"));
@@ -539,7 +640,10 @@ mod tests {
         let mut subs = Subscriptions::defaults();
         let r = call(&b, &mut subs, "spectrum", json!({})).await;
         let v = r.result.unwrap();
-        assert_eq!(v["bands"].as_array().unwrap().len(), crate::types::SPECTRUM_BANDS);
+        assert_eq!(
+            v["bands"].as_array().unwrap().len(),
+            crate::types::SPECTRUM_BANDS
+        );
         assert!(v["tsMs"].as_u64().unwrap() > 0);
 
         let ev = event_to_value(&Event::Playback { now: b.snapshot() });

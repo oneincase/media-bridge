@@ -22,6 +22,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  msrv:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - run: cargo check --locked --all-targets --all-features
+      - run: cargo test --locked --no-default-features
+      - run: bash scripts/test-verify.sh
+
   # ── 1. 三平台测试 ──────────────────────────────────────────────────────
   # 为什么先跑测试：这个项目的平台后端是 cfg 门控的，**同一个平台编过的代码在别的
   # 平台上根本不编译** —— 只做「本机测试 + 交叉编译检查」会漏掉平台专属 bug
@@ -37,13 +46,20 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked --features ${{ env.FEATURES }}
+      - name: 工作区测试及构建产物冲突检查
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --workspace --all-features 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
+          if grep -Fq 'output filename collision' "$RUNNER_TEMP/cargo-test.log"; then
+            exit 1
+          fi
 
   # ── 2. macOS：x64 + arm64 两个切片合成一个通用二进制 ─────────────────────
   # 在 arm64 runner 上交叉编出 x86_64 切片（同一个 SDK，可靠），避免依赖 Intel runner。
   build-macos:
     name: build (darwin-universal)
-    needs: test
+    needs: [test, msrv]
     if: github.event_name != 'pull_request'
     runs-on: macos-14
     steps:
@@ -56,10 +72,12 @@ jobs:
         run: |
           # 先建 helper（macOS 15.4+ 的 MediaRemote 权限通道，会被嵌进主二进制；
           # 两个切片各嵌各自架构的那一份，所以两个 target 都要先建）
-          cargo build --locked --release -p media-bridge-mac-helper --target aarch64-apple-darwin
-          cargo build --locked --release -p media-bridge-mac-helper --target x86_64-apple-darwin
-          cargo build --locked --release --features "$FEATURES" --target aarch64-apple-darwin
-          cargo build --locked --release --features "$FEATURES" --target x86_64-apple-darwin
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --locked --release -p media-bridge-mac-helper --target "$target"
+            helper="$PWD/target/$target/release/libmedia_bridge_mac_helper.dylib"
+            test -s "$helper"
+            MB_MAC_HELPER_DYLIB="$helper" cargo build --locked --release --features "$FEATURES" --target "$target"
+          done
       - name: 合成通用二进制并核对
         run: |
           mkdir -p dist
@@ -90,7 +108,7 @@ jobs:
   # ── 3. Windows：x64（覆盖 x64 与 ARM64，后者跑模拟）+ 原生 ARM64 ──────────
   build-windows:
     name: build (${{ matrix.name }})
-    needs: test
+    needs: [test, msrv]
     if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
@@ -134,7 +152,7 @@ jobs:
   # 这里给它 25 分钟上限、允许失败；跑成功了再由下面的 attach 任务补传到 Release。
   build-win32-arm64:
     name: build (win32-arm64, 可选)
-    needs: test
+    needs: [test, msrv]
     if: github.event_name != 'pull_request'
     runs-on: windows-11-arm
     continue-on-error: true
@@ -169,7 +187,7 @@ jobs:
   # ── 4. Linux：x64 / arm64（glibc 2.35 基线）+ x64 静态（任何发行版都能跑）──
   build-linux:
     name: build (${{ matrix.name }})
-    needs: test
+    needs: [test, msrv]
     if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false

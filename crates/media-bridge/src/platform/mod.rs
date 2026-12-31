@@ -43,6 +43,8 @@ pub struct RawNowPlaying {
     pub now: NowPlaying,
     /// 封面字节（播放器没有封面时为 `None`）
     pub artwork_raw: Option<RawArtwork>,
+    /// 明确由播放器提供的图片地址，与媒体 URL 分开。
+    pub artwork_url: Option<String>,
 }
 
 impl RawNowPlaying {
@@ -51,6 +53,7 @@ impl RawNowPlaying {
         Self {
             now: NowPlaying::empty(now_ms),
             artwork_raw: None,
+            artwork_url: None,
         }
     }
 
@@ -63,7 +66,12 @@ impl RawNowPlaying {
         self.now.track.as_ref().map(|t| t.id.as_str()).unwrap_or("")
     }
 
-    fn from_parts(track: Option<Track>, playback: crate::types::Playback, capabilities: Capabilities, now_ms: u64) -> Self {
+    fn from_parts(
+        track: Option<Track>,
+        playback: crate::types::Playback,
+        capabilities: Capabilities,
+        now_ms: u64,
+    ) -> Self {
         let has_media = track.as_ref().is_some_and(|t| t.has_content());
         let track = if has_media { track } else { None };
         Self {
@@ -71,10 +79,15 @@ impl RawNowPlaying {
                 has_media,
                 track,
                 playback,
-                capabilities: if has_media { capabilities } else { Capabilities::NONE },
+                capabilities: if has_media {
+                    capabilities
+                } else {
+                    Capabilities::NONE
+                },
                 captured_at_ms: now_ms,
             },
             artwork_raw: None,
+            artwork_url: None,
         }
     }
 }

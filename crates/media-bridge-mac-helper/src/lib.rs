@@ -18,9 +18,9 @@
 #![cfg(target_os = "macos")]
 
 use block2::RcBlock;
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::sync::{OnceLock, mpsc};
+use std::time::Duration;
 
 // ── CoreFoundation / libSystem 的最小 FFI（只用到读字典这一路）──────────────
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -30,14 +30,14 @@ unsafe extern "C" {
     fn CFGetTypeID(cf: *const c_void) -> usize;
     fn CFStringGetTypeID() -> usize;
     fn CFNumberGetTypeID() -> usize;
+    fn CFDateGetTypeID() -> usize;
+    fn CFDateGetAbsoluteTime(date: *const c_void) -> f64;
     fn CFDataGetTypeID() -> usize;
     fn CFStringGetLength(s: *const c_void) -> isize;
     fn CFStringGetCString(s: *const c_void, buf: *mut c_char, size: isize, enc: u32) -> bool;
     fn CFNumberGetValue(num: *const c_void, the_type: isize, out: *mut c_void) -> bool;
     fn CFDataGetBytePtr(d: *const c_void) -> *const u8;
     fn CFDataGetLength(d: *const c_void) -> isize;
-    fn CFRetain(cf: *const c_void) -> *const c_void;
-    fn CFRelease(cf: *const c_void);
 }
 
 #[link(name = "System")]
@@ -78,6 +78,7 @@ struct Keys {
     album: *const c_void,
     genre: *const c_void,
     duration: *const c_void,
+    timestamp: *const c_void,
     elapsed: *const c_void,
     calculated_elapsed: *const c_void,
     rate: *const c_void,
@@ -96,10 +97,9 @@ unsafe impl Sync for Keys {}
 fn api() -> Option<&'static Api> {
     static API: OnceLock<Option<Api>> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let path = CString::new(
-            "/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote",
-        )
-        .ok()?;
+        let path =
+            CString::new("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote")
+                .ok()?;
         let handle = dlopen(path.as_ptr(), RTLD_NOW);
         if handle.is_null() {
             return None;
@@ -141,6 +141,7 @@ fn api() -> Option<&'static Api> {
                 album: key("kMRMediaRemoteNowPlayingInfoAlbum"),
                 genre: key("kMRMediaRemoteNowPlayingInfoGenre"),
                 duration: key("kMRMediaRemoteNowPlayingInfoDuration"),
+                timestamp: key("kMRMediaRemoteNowPlayingInfoTimestamp"),
                 elapsed: key("kMRMediaRemoteNowPlayingInfoElapsedTime"),
                 calculated_elapsed: key("kMRMediaRemoteNowPlayingInfoCalculatedElapsedTime"),
                 rate: key("kMRMediaRemoteNowPlayingInfoPlaybackRate"),
@@ -158,32 +159,15 @@ fn api() -> Option<&'static Api> {
 }
 
 /// 发一次带 block 的查询并等回执（block 可能晚到，所以超时也只把它漏在堆上、不提前释放）。
-///
-/// 两个具体类型各写一份：block2 的 `IntoBlock` 不为**泛型**闭包实现，
-/// 而裸指针又不是 `Send`（跨线程回填需要可 Send 的值）—— 指针因此按 `usize` 收。
 fn query_i32(f: Option<QueryFn>, queue: *mut c_void) -> Option<i32> {
     let f = f?;
-    let slot: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
-    let writer = slot.clone();
+    let (tx, rx) = mpsc::sync_channel(1);
     let block = RcBlock::new(move |v: c_int| {
-        if let Ok(mut g) = writer.lock() {
-            *g = Some(v);
-        }
+        let _ = tx.try_send(v);
     });
     unsafe { f(queue, RcBlock::as_ptr(&block).cast()) };
-    let deadline = Instant::now() + READ_TIMEOUT;
-    let mut out = None;
-    while Instant::now() < deadline {
-        if let Ok(g) = slot.lock()
-            && let Some(v) = *g
-        {
-            out = Some(v);
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
     std::mem::forget(block);
-    out
+    rx.recv_timeout(READ_TIMEOUT).ok()
 }
 
 /// 从 CFString 取值（UTF-8）。
@@ -237,36 +221,37 @@ fn read_json(with_artwork: bool) -> serde_json::Value {
         unsafe { reg(api.queue) };
     }
 
-    // 字典只在回调期间有效 → 回调里 CFRetain 带出来，读完再 CFRelease
-    let slot: Arc<Mutex<Option<*const c_void>>> = Arc::new(Mutex::new(None));
-    let writer = slot.clone();
+    // 字典仅在回调期间有效。只跨线程传递已复制的 Rust 值。
+    let (tx, rx) = mpsc::sync_channel(1);
     let block = RcBlock::new(move |dict: *const c_void| {
-        if !dict.is_null() {
-            unsafe { CFRetain(dict) };
-        }
-        if let Ok(mut g) = writer.lock() {
-            *g = Some(dict);
-        }
+        let value = unsafe { parse_info(dict, &api.keys, with_artwork) };
+        let _ = tx.try_send(value);
     });
     unsafe { (api.get_info)(api.queue, RcBlock::as_ptr(&block).cast()) };
-    let deadline = Instant::now() + READ_TIMEOUT;
-    let mut dict: *const c_void = std::ptr::null();
-    while Instant::now() < deadline {
-        if let Ok(g) = slot.lock()
-            && let Some(d) = *g
-        {
-            dict = d;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    // 同 query_i32，超时后系统仍可能调用 block。
     std::mem::forget(block);
+    let Ok(mut value) = rx.recv_timeout(READ_TIMEOUT) else {
+        return serde_json::json!({ "ok": true, "hasMedia": false, "detail": "MediaRemote 未回执" });
+    };
+    if value["hasMedia"] == true {
+        // 这两个查询也使用 api.queue，必须在回调之外等待。
+        if let Some(playing) = query_i32(api.get_is_playing, api.queue) {
+            value["playing"] = (playing != 0).into();
+        }
+        if let Some(pid) = query_i32(api.get_pid, api.queue) {
+            value["appPid"] = pid.into();
+        }
+    }
+    value
+}
 
+/// # Safety
+/// dict 必须为空指针或回调期间有效的 CFDictionary，keys 来自已加载的 API。
+unsafe fn parse_info(dict: *const c_void, keys: &Keys, with_artwork: bool) -> serde_json::Value {
     if dict.is_null() {
         return serde_json::json!({ "ok": true, "hasMedia": false, "detail": "MediaRemote 未回执" });
     }
 
-    let keys = &api.keys;
     let get = |k: *const c_void| -> *const c_void {
         if k.is_null() {
             std::ptr::null()
@@ -281,8 +266,8 @@ fn read_json(with_artwork: bool) -> serde_json::Value {
     let content_id = unsafe { cf_string(get(keys.content_id)) }.unwrap_or_default();
     let duration_s = unsafe { cf_number(get(keys.duration)) };
     // 位置优先 CalculatedElapsedTime（系统算好的当前值），退回 ElapsedTime
-    let position_s = unsafe { cf_number(get(keys.calculated_elapsed)) }
-        .or_else(|| unsafe { cf_number(get(keys.elapsed)) });
+    let calculated = unsafe { cf_number(get(keys.calculated_elapsed)) };
+    let position_s = calculated.or_else(|| unsafe { cf_number(get(keys.elapsed)) });
     let rate = unsafe { cf_number(get(keys.rate)) };
     let repeat = unsafe { cf_number(get(keys.repeat)) };
     let shuffle = unsafe { cf_number(get(keys.shuffle)) };
@@ -292,18 +277,8 @@ fn read_json(with_artwork: bool) -> serde_json::Value {
     // 没有曲名也没有歌手 = 守护进程没给有效数据（本轮按「没有媒体」处理）
     if title.is_empty() && artist.is_empty() {
         let keys_count = unsafe { CFDictionaryGetCount(dict) };
-        unsafe { CFRelease(dict) };
         return serde_json::json!({ "ok": true, "hasMedia": false, "keys": keys_count });
     }
-
-    let playing: Option<bool> = query_i32(api.get_is_playing, api.queue).map(|v| v != 0);
-    // 应用名（`MRMediaRemoteGetNowPlayingApplicationDisplayName`）与能力位
-    //（`MRMediaRemoteGetSupportedCommands`）在 macOS 27 上**取不到**：前者调了会崩
-    //（回调返回 CFStringRef 的 block，实测在 perl 进程里必崩），后者回空数组。
-    // 因此这里只取 PID；能力位由服务层回落到「常见播放器都能做」的 BASIC 档，
-    // 名称字段留空（直连路径在 15.4 以下仍然提供它们）。
-    let app_pid: Option<i64> = query_i32(api.get_pid, api.queue).map(i64::from);
-    let commands: Vec<i64> = Vec::new();
 
     let mut out = serde_json::Map::new();
     out.insert("ok".into(), true.into());
@@ -315,10 +290,29 @@ fn read_json(with_artwork: bool) -> serde_json::Value {
     out.insert("contentId".into(), content_id.into());
     // 毫秒按**整数**发：JSON 里写成 211167.0 会让只认整数的消费端（as_u64）读成 0
     if let Some(v) = duration_s {
-        out.insert("durationMs".into(), ((v.max(0.0) * 1000.0).round() as i64).into());
+        out.insert(
+            "durationMs".into(),
+            ((v.max(0.0) * 1000.0).round() as i64).into(),
+        );
     }
     if let Some(v) = position_s {
-        out.insert("positionMs".into(), ((v.max(0.0) * 1000.0).round() as i64).into());
+        let stamp = get(keys.timestamp);
+        if calculated.is_none()
+            && !stamp.is_null()
+            && unsafe { CFGetTypeID(stamp) == CFDateGetTypeID() }
+        {
+            let seconds = unsafe { CFDateGetAbsoluteTime(stamp) };
+            if seconds > 0.0 {
+                out.insert(
+                    "positionAtMs".into(),
+                    (((seconds + 978_307_200.) * 1000.) as u64).into(),
+                );
+            }
+        }
+        out.insert(
+            "positionMs".into(),
+            ((v.max(0.0) * 1000.0).round() as i64).into(),
+        );
     }
     if let Some(v) = rate {
         out.insert("rate".into(), v.into());
@@ -335,16 +329,6 @@ fn read_json(with_artwork: bool) -> serde_json::Value {
     if let Some(v) = disc_number {
         out.insert("discNumber".into(), (v as i64).into());
     }
-    if let Some(p) = playing {
-        out.insert("playing".into(), p.into());
-    }
-    if let Some(p) = app_pid {
-        out.insert("appPid".into(), p.into());
-    }
-    if !commands.is_empty() {
-        out.insert("commands".into(), commands.into());
-    }
-
     if with_artwork {
         let data = get(keys.artwork_data);
         if !data.is_null() && unsafe { CFGetTypeID(data) } == unsafe { CFDataGetTypeID() } {
@@ -363,9 +347,7 @@ fn read_json(with_artwork: bool) -> serde_json::Value {
         }
     }
 
-    let value = serde_json::Value::Object(out);
-    unsafe { CFRelease(dict) };
-    value
+    serde_json::Value::Object(out)
 }
 
 /// 极其朴素的 base64（只需 encode，避免为它引一个依赖）。
@@ -420,4 +402,63 @@ pub extern "C" fn mb_now_playing_json() {
 #[unsafe(no_mangle)]
 pub extern "C" fn mb_now_playing_json_with_artwork() {
     emit(true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::null;
+
+    unsafe extern "C" {
+        fn CFDictionaryCreateMutable(
+            allocator: *const c_void,
+            capacity: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *mut c_void;
+        fn CFDictionarySetValue(dict: *mut c_void, key: *const c_void, value: *const c_void);
+        fn CFStringCreateWithCString(
+            allocator: *const c_void,
+            text: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFDataCreate(allocator: *const c_void, bytes: *const u8, len: isize) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[test]
+    fn null_callback_has_no_media() {
+        let result = unsafe { parse_info(null(), &Keys::default(), false) };
+        assert_eq!(result["hasMedia"], false);
+    }
+
+    #[test]
+    fn copied_values_outlive_the_callback_dictionary() {
+        let (plain, with_cover) = std::thread::spawn(|| unsafe {
+            // 无回调的字典按指针身份匹配键，键和值均由本测试持有。
+            let dict = CFDictionaryCreateMutable(null(), 0, null(), null());
+            let title =
+                CFStringCreateWithCString(null(), c"测试曲目".as_ptr(), K_CF_STRING_ENCODING_UTF8);
+            let data = CFDataCreate(null(), b"abc".as_ptr(), 3);
+            assert!(!dict.is_null() && !title.is_null() && !data.is_null());
+            let keys = Keys {
+                title,
+                artwork_data: data,
+                ..Default::default()
+            };
+            CFDictionarySetValue(dict, keys.title, title);
+            CFDictionarySetValue(dict, keys.artwork_data, data);
+            let plain = parse_info(dict, &keys, false);
+            let with_cover = parse_info(dict, &keys, true);
+            CFRelease(dict);
+            CFRelease(title);
+            CFRelease(data);
+            (plain, with_cover)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(plain["title"], "测试曲目");
+        assert!(plain.get("artworkBase64").is_none());
+        assert_eq!(with_cover["artworkBase64"], "YWJj");
+    }
 }

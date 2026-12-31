@@ -16,9 +16,9 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::Result;
 use crate::types::{LrcLine, Lyrics};
 use crate::util::{sanitize_filename, short_hash};
-use crate::Result;
 
 /// 取词请求。
 #[derive(Debug, Clone)]
@@ -32,7 +32,11 @@ pub struct LyricsQuery {
 }
 
 impl LyricsQuery {
-    pub fn new(title: impl Into<String>, artist: impl Into<String>, album: impl Into<String>) -> Self {
+    pub fn new(
+        title: impl Into<String>,
+        artist: impl Into<String>,
+        album: impl Into<String>,
+    ) -> Self {
         Self {
             title: title.into(),
             artist: artist.into(),
@@ -183,7 +187,10 @@ pub fn parse_lrc(text: &str) -> LrcDoc {
     LrcDoc {
         meta,
         synced: false,
-        lines: plain.into_iter().map(|text| LrcLine { t_ms: 0, text }).collect(),
+        lines: plain
+            .into_iter()
+            .map(|text| LrcLine { t_ms: 0, text })
+            .collect(),
         raw,
     }
 }
@@ -262,7 +269,7 @@ fn parse_timestamp(s: &str) -> Option<i64> {
     } else {
         (secs_part.trim().parse::<i64>().ok()?, 0)
     };
-    if secs < 0 || secs >= 60 {
+    if !(0..60).contains(&secs) {
         return None;
     }
     Some(minutes * 60_000 + secs * 1000 + frac_ms)
@@ -428,9 +435,9 @@ impl LyricsResolver {
         if !q.is_usable() {
             return None;
         }
-        self.from_sidecar(q)
-            .or_else(|| self.from_cache(q))
-            .or_else(|| self.from_embedded(q))
+        self.lookup_sidecar(q)
+            .or_else(|| self.lookup_cache(q))
+            .or_else(|| self.lookup_embedded(q))
     }
 
     /// 在线取词（LRCLIB）。未启用 `online` 时直接返回 `None`。
@@ -455,7 +462,7 @@ impl LyricsResolver {
     }
 
     /// 音频文件旁边的 `.lrc`。
-    fn from_sidecar(&self, q: &LyricsQuery) -> Option<Lyrics> {
+    fn lookup_sidecar(&self, q: &LyricsQuery) -> Option<Lyrics> {
         let file = q.file_path.as_ref()?;
         let stem = file.file_stem()?.to_str()?;
         let dir = file.parent()?;
@@ -477,7 +484,7 @@ impl LyricsResolver {
     }
 
     /// `<cache>/lyrics/` 里按「歌手 - 歌名」或曲目键命中的文件。
-    fn from_cache(&self, q: &LyricsQuery) -> Option<Lyrics> {
+    fn lookup_cache(&self, q: &LyricsQuery) -> Option<Lyrics> {
         let dir = self.cache_dir.join("lyrics");
         let base = sanitize_filename(&q.file_base(), 120);
         let mut candidates = vec![
@@ -494,7 +501,7 @@ impl LyricsResolver {
     }
 
     /// 内嵌歌词标签。
-    fn from_embedded(&self, q: &LyricsQuery) -> Option<Lyrics> {
+    fn lookup_embedded(&self, q: &LyricsQuery) -> Option<Lyrics> {
         #[cfg(feature = "embedded")]
         {
             let file = q.file_path.as_ref()?;
@@ -503,7 +510,7 @@ impl LyricsResolver {
             if text.trim().is_empty() {
                 return None;
             }
-            return Some(parse_lrc(&text).into_lyrics("embedded", &q.track_key()));
+            Some(parse_lrc(&text).into_lyrics("embedded", &q.track_key()))
         }
         #[cfg(not(feature = "embedded"))]
         {
@@ -639,7 +646,9 @@ fn lrclib_lookup(q: &LyricsQuery) -> Option<LrcDoc> {
     }
 
     // 2) 搜索接口：时长差是主序（带时间轴的优先）
-    let query = format!("{} {}", q.artist.trim(), q.title.trim()).trim().to_string();
+    let query = format!("{} {}", q.artist.trim(), q.title.trim())
+        .trim()
+        .to_string();
     if query.is_empty() {
         return None;
     }
@@ -674,7 +683,9 @@ fn urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.as_bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
             b' ' => out.push('+'),
             _ => out.push_str(&format!("%{b:02X}")),
         }
@@ -697,9 +708,27 @@ mod tests {
         assert_eq!(doc.meta.album, "某专辑");
         assert_eq!(doc.meta.offset_ms, 500);
         assert_eq!(doc.lines.len(), 3);
-        assert_eq!(doc.lines[0], LrcLine { t_ms: 1_000, text: "第一行".into() });
-        assert_eq!(doc.lines[1], LrcLine { t_ms: 5_500, text: "第二行".into() });
-        assert_eq!(doc.lines[2], LrcLine { t_ms: 62_250, text: "第三行".into() });
+        assert_eq!(
+            doc.lines[0],
+            LrcLine {
+                t_ms: 1_000,
+                text: "第一行".into()
+            }
+        );
+        assert_eq!(
+            doc.lines[1],
+            LrcLine {
+                t_ms: 5_500,
+                text: "第二行".into()
+            }
+        );
+        assert_eq!(
+            doc.lines[2],
+            LrcLine {
+                t_ms: 62_250,
+                text: "第三行".into()
+            }
+        );
     }
 
     #[test]
@@ -707,7 +736,10 @@ mod tests {
         let text = "[00:10.00]后出现的\n[00:02.00]先出现的\n[00:02.00][00:20.00]重复行\n";
         let doc = parse_lrc(text);
         assert_eq!(
-            doc.lines.iter().map(|l| (l.t_ms, l.text.as_str())).collect::<Vec<_>>(),
+            doc.lines
+                .iter()
+                .map(|l| (l.t_ms, l.text.as_str()))
+                .collect::<Vec<_>>(),
             vec![
                 (2_000, "先出现的"),
                 (2_000, "重复行"),
@@ -733,7 +765,13 @@ mod tests {
 
         let synced = parse_lrc("[Chorus]\n[00:01.00]歌词\n");
         assert!(synced.synced);
-        assert_eq!(synced.lines, vec![LrcLine { t_ms: 1_000, text: "歌词".into() }]);
+        assert_eq!(
+            synced.lines,
+            vec![LrcLine {
+                t_ms: 1_000,
+                text: "歌词".into()
+            }]
+        );
     }
 
     #[test]
@@ -752,10 +790,14 @@ mod tests {
     #[test]
     fn tolerates_bom_crlf_and_nonstandard_colon_fraction() {
         // 中文歌词站常见的 `[mm:ss:xx]`：末段是小数秒（50 → 0.50s）
-        let text = "\u{feff}[00:03:50]非标准厘秒写法\r\n[00:04.123]毫秒写法\r\n[01:02.25]常规写法\r\n";
+        let text =
+            "\u{feff}[00:03:50]非标准厘秒写法\r\n[00:04.123]毫秒写法\r\n[01:02.25]常规写法\r\n";
         let doc = parse_lrc(text);
         assert_eq!(
-            doc.lines.iter().map(|l| (l.t_ms, l.text.as_str())).collect::<Vec<_>>(),
+            doc.lines
+                .iter()
+                .map(|l| (l.t_ms, l.text.as_str()))
+                .collect::<Vec<_>>(),
             vec![
                 (3_500, "非标准厘秒写法"),
                 (4_123, "毫秒写法"),
@@ -793,7 +835,11 @@ mod tests {
     fn negative_offset_shifts_lyrics_earlier() {
         let l = parse_lrc("[offset:-2000]\n[00:10.00]a\n[00:20.00]b\n").into_lyrics("test", "k");
         assert_eq!(l.effective_t_ms(0), Some(8_000));
-        assert_eq!(l.active_index(18_500), Some(1), "offset -2000 时第 2 行 18s 就生效");
+        assert_eq!(
+            l.active_index(18_500),
+            Some(1),
+            "offset -2000 时第 2 行 18s 就生效"
+        );
     }
 
     #[test]
@@ -801,7 +847,11 @@ mod tests {
         assert_eq!(strip_track_prefix("01 - Song"), "Song");
         assert_eq!(strip_track_prefix("07.Song"), "Song");
         assert_eq!(strip_track_prefix("Song"), "Song");
-        assert_eq!(strip_track_prefix("2024 Song"), "2024 Song", "4 位数字不当序号");
+        assert_eq!(
+            strip_track_prefix("2024 Song"),
+            "2024 Song",
+            "4 位数字不当序号"
+        );
         assert_eq!(strip_track_prefix("01 - "), "01 - ", "剥完是空则原样返回");
     }
 
@@ -823,7 +873,10 @@ mod tests {
 
     #[test]
     fn sidecar_and_cache_lookup_work_off_disk() {
-        let dir = std::env::temp_dir().join(format!("mb-lyrics-{}", crate::util::short_hash(&crate::util::uuid_v4_ish())));
+        let dir = std::env::temp_dir().join(format!(
+            "mb-lyrics-{}",
+            crate::util::short_hash(&crate::util::uuid_v4_ish())
+        ));
         let audio_dir = dir.join("music");
         std::fs::create_dir_all(&audio_dir).unwrap();
         let audio = audio_dir.join("03 - My Song.mp3");
@@ -834,7 +887,9 @@ mod tests {
         let q = LyricsQuery::new("My Song", "Someone", "Album")
             .with_duration(60_000)
             .with_file(Some(audio.clone()));
-        let hit = resolver.resolve_local(&q).expect("应命中同名 sidecar（去掉序号前缀后）");
+        let hit = resolver
+            .resolve_local(&q)
+            .expect("应命中同名 sidecar（去掉序号前缀后）");
         assert_eq!(hit.source, "sidecar");
         assert_eq!(hit.lines[0].text, "侧车歌词");
         assert!(hit.synced);

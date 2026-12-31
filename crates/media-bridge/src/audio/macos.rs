@@ -268,8 +268,13 @@ pub(crate) fn start(shared: Arc<CaptureShared>) -> Result<()> {
     unsafe { CFRelease(agg_desc.0) };
     if st != 0 {
         unsafe { AudioHardwareDestroyProcessTap(tap_id) };
-        shared.set_state(SourceState::Unavailable, format!("创建聚合设备失败（OSStatus {st}）"));
-        return Err(BridgeError::other(format!("AudioHardwareCreateAggregateDevice = {st}")));
+        shared.set_state(
+            SourceState::Unavailable,
+            format!("创建聚合设备失败（OSStatus {st}）"),
+        );
+        return Err(BridgeError::other(format!(
+            "AudioHardwareCreateAggregateDevice = {st}"
+        )));
     }
 
     // 5) IOProc：只做「混单声道 → 写环」
@@ -303,17 +308,31 @@ pub(crate) fn start(shared: Arc<CaptureShared>) -> Result<()> {
 
     let mut proc_id: *mut c_void = std::ptr::null_mut();
     let st = unsafe {
-        AudioDeviceCreateIOProcIDWithBlock(&mut proc_id, agg_id, std::ptr::null_mut(), block2::RcBlock::as_ptr(&block).cast())
+        AudioDeviceCreateIOProcIDWithBlock(
+            &mut proc_id,
+            agg_id,
+            std::ptr::null_mut(),
+            block2::RcBlock::as_ptr(&block).cast(),
+        )
     };
     if st != 0 {
         unsafe {
             AudioHardwareDestroyAggregateDevice(agg_id);
             AudioHardwareDestroyProcessTap(tap_id);
             drop(Box::from_raw(ctx));
-            drop(Vec::from_raw_parts(scratch, 0, SCRATCH_BYTES / std::mem::size_of::<f32>()));
+            drop(Vec::from_raw_parts(
+                scratch,
+                0,
+                SCRATCH_BYTES / std::mem::size_of::<f32>(),
+            ));
         }
-        shared.set_state(SourceState::Unavailable, format!("创建 IOProc 失败（OSStatus {st}）"));
-        return Err(BridgeError::other(format!("AudioDeviceCreateIOProcIDWithBlock = {st}")));
+        shared.set_state(
+            SourceState::Unavailable,
+            format!("创建 IOProc 失败（OSStatus {st}）"),
+        );
+        return Err(BridgeError::other(format!(
+            "AudioDeviceCreateIOProcIDWithBlock = {st}"
+        )));
     }
 
     let st = unsafe { AudioDeviceStart(agg_id, proc_id) };
@@ -323,9 +342,16 @@ pub(crate) fn start(shared: Arc<CaptureShared>) -> Result<()> {
             AudioHardwareDestroyAggregateDevice(agg_id);
             AudioHardwareDestroyProcessTap(tap_id);
             drop(Box::from_raw(ctx));
-            drop(Vec::from_raw_parts(scratch, 0, SCRATCH_BYTES / std::mem::size_of::<f32>()));
+            drop(Vec::from_raw_parts(
+                scratch,
+                0,
+                SCRATCH_BYTES / std::mem::size_of::<f32>(),
+            ));
         }
-        shared.set_state(SourceState::Unavailable, format!("启动采集设备失败（OSStatus {st}）"));
+        shared.set_state(
+            SourceState::Unavailable,
+            format!("启动采集设备失败（OSStatus {st}）"),
+        );
         return Err(BridgeError::other(format!("AudioDeviceStart = {st}")));
     }
 
@@ -357,7 +383,11 @@ pub(crate) fn start(shared: Arc<CaptureShared>) -> Result<()> {
         format!(
             "CoreAudio 进程 tap（{:.0}Hz / {channels}ch / {}）",
             asbd.sample_rate,
-            if non_interleaved { "非交错" } else { "交错" }
+            if non_interleaved {
+                "非交错"
+            } else {
+                "交错"
+            }
         ),
     );
     Ok(())
@@ -434,7 +464,9 @@ fn read_tap_format(tap_id: u32) -> Result<Asbd> {
         )
     };
     if st != 0 {
-        return Err(BridgeError::other(format!("AudioObjectGetPropertyData(tfmt) = {st}")));
+        return Err(BridgeError::other(format!(
+            "AudioObjectGetPropertyData(tfmt) = {st}"
+        )));
     }
     Ok(asbd)
 }
@@ -459,7 +491,9 @@ fn read_tap_uid(tap_id: u32) -> Result<String> {
         )
     };
     if st != 0 || uid_ref.is_null() {
-        return Err(BridgeError::other(format!("读 kAudioTapPropertyUID 失败（OSStatus {st}）")));
+        return Err(BridgeError::other(format!(
+            "读 kAudioTapPropertyUID 失败（OSStatus {st}）"
+        )));
     }
     let mut buf = [0i8; 256];
     let ok = unsafe { CFStringGetCString(uid_ref, buf.as_mut_ptr(), buf.len() as isize, CF_UTF8) };
@@ -501,14 +535,22 @@ fn build_aggregate_description(tap_uid: &str, tap_id: u32) -> Result<CfOwned> {
         let sub = dict_new();
         CFDictionarySetValue(sub, k_uid, mk(tap_uid));
         CFDictionarySetValue(sub, k_drift, kCFBooleanTrue);
-        let taps = CFArrayCreate(std::ptr::null(), &(sub as *const c_void), 1, &kCFTypeArrayCallBacks);
+        let taps = CFArrayCreate(
+            std::ptr::null(),
+            &(sub as *const c_void),
+            1,
+            &kCFTypeArrayCallBacks,
+        );
 
         let agg = dict_new();
         CFDictionarySetValue(agg, k_name, mk("media-bridge-tap-agg"));
         CFDictionarySetValue(
             agg,
             k_uid,
-            mk(&format!("media-bridge-agg-{tap_id}-{}", crate::util::uuid_v4_ish())),
+            mk(&format!(
+                "media-bridge-agg-{tap_id}-{}",
+                crate::util::uuid_v4_ish()
+            )),
         );
         CFDictionarySetValue(agg, k_private, kCFBooleanTrue);
         CFDictionarySetValue(agg, k_taps, taps);

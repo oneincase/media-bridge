@@ -21,8 +21,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient,
-    IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
+    eConsole, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -93,15 +94,16 @@ fn run(shared: Arc<CaptureShared>, init_tx: &std::sync::mpsc::Sender<Result<()>>
     }
 
     // 枚举器整个会话都要用：设备切换检测每 0.5s 要查一次默认端点
-    let enumerator: IMMDeviceEnumerator = match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
-        Ok(e) => e,
-        Err(e) => {
-            let msg = format!("创建 IMMDeviceEnumerator 失败：{e}");
-            shared.set_state(SourceState::Unavailable, msg.clone());
-            let _ = init_tx.send(Err(BridgeError::unavailable(msg)));
-            return Ok(());
-        }
-    };
+    let enumerator: IMMDeviceEnumerator =
+        match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
+            Ok(e) => e,
+            Err(e) => {
+                let msg = format!("创建 IMMDeviceEnumerator 失败：{e}");
+                shared.set_state(SourceState::Unavailable, msg.clone());
+                let _ = init_tx.send(Err(BridgeError::unavailable(msg)));
+                return Ok(());
+            }
+        };
 
     // 重开循环。只有「第一次打开」的失败会让 start() 拿到 Err（与老行为一致）；
     // 运行中的失败一律退避重试 —— 设备移除是常态（蓝牙断连、拔耳机），
@@ -173,10 +175,10 @@ fn capture_loop(
             polls = 0;
             // 默认设备变了（切耳机/蓝牙）：旧流绑在旧设备上只会出静音，退出去重开。
             // 查询失败当作「没变」处理 —— 短暂的 COM 失败不该把采集干掉，下轮再查。
-            if let Some(id) = unsafe { default_device_id(enumerator) } {
-                if id != device_id {
-                    return StreamOutcome::Reopen;
-                }
+            if let Some(id) = unsafe { default_device_id(enumerator) }
+                && id != device_id
+            {
+                return StreamOutcome::Reopen;
             }
         }
         loop {
@@ -196,7 +198,8 @@ fn capture_loop(
             let mut data: *mut u8 = std::ptr::null_mut();
             let mut num_frames: u32 = 0;
             let mut flags: u32 = 0;
-            let ok = unsafe { capture.GetBuffer(&mut data, &mut num_frames, &mut flags, None, None) };
+            let ok =
+                unsafe { capture.GetBuffer(&mut data, &mut num_frames, &mut flags, None, None) };
             if let Err(e) = ok {
                 shared.set_state(
                     SourceState::Error,
@@ -221,7 +224,10 @@ fn capture_loop(
                     shared.push(&scratch, format.sample_rate);
                 } else {
                     let bytes = unsafe {
-                        std::slice::from_raw_parts(data, num_frames as usize * format.block_align as usize)
+                        std::slice::from_raw_parts(
+                            data,
+                            num_frames as usize * format.block_align as usize,
+                        )
                     };
                     format.decode_mono(bytes, &mut scratch);
                     shared.push(&scratch, format.sample_rate);
@@ -302,7 +308,12 @@ impl MixFormat {
                     let mut sum = 0.0f32;
                     for c in 0..ch {
                         let i = (f * ch + c) * 4;
-                        let v = f32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+                        let v = f32::from_le_bytes([
+                            bytes[i],
+                            bytes[i + 1],
+                            bytes[i + 2],
+                            bytes[i + 3],
+                        ]);
                         sum += v;
                     }
                     out.push(sum / ch as f32);

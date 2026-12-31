@@ -41,8 +41,8 @@ pub use error::{BridgeError, Result};
 pub use service::{BridgeConfig, MediaBridge};
 pub use types::{
     Artwork, ArtworkOrigin, Capabilities, ControlOutcome, LoopMode, LrcLine, Lyrics, NowPlaying,
-    Playback, PlaybackState, PositionSource, SourceState, SourceStatus, SpectrumFrame, Status,
-    Track, TrackSource, TransportCommand, SPECTRUM_BANDS,
+    Playback, PlaybackState, PositionSource, SPECTRUM_BANDS, SourceState, SourceStatus,
+    SpectrumFrame, Status, Track, TrackSource, TransportCommand,
 };
 
 /// crate 版本。

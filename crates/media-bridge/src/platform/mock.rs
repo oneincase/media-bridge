@@ -68,7 +68,7 @@ impl Default for MockConfig {
 impl MockConfig {
     /// 从 JSON 覆盖字段（`--mock-config '{...}'` 用）。
     pub fn from_json(json: &str) -> Result<Self> {
-        #[derive(serde::Deserialize)]
+        #[derive(Default, serde::Deserialize)]
         #[serde(rename_all = "camelCase", default)]
         struct Patch {
             title: Option<String>,
@@ -82,22 +82,7 @@ impl MockConfig {
             with_lyrics: Option<bool>,
             provider_label: Option<String>,
         }
-        impl Default for Patch {
-            fn default() -> Self {
-                Self {
-                    title: None,
-                    artist: None,
-                    album: None,
-                    duration_ms: None,
-                    playing: None,
-                    position_ms: None,
-                    rate: None,
-                    with_artwork: None,
-                    with_lyrics: None,
-                    provider_label: None,
-                }
-            }
-        }
+
         let patch: Patch = serde_json::from_str(json)
             .map_err(|e| BridgeError::Protocol(format!("mock 配置不是合法 JSON：{e}")))?;
         let mut cfg = Self::default();
@@ -186,7 +171,11 @@ impl MockSession {
     pub fn with_config(config: MockConfig) -> Self {
         let state = State {
             rate: config.rate,
-            state: if config.playing { PlaybackState::Playing } else { PlaybackState::Paused },
+            state: if config.playing {
+                PlaybackState::Playing
+            } else {
+                PlaybackState::Paused
+            },
             position_ms: config.position_ms,
             anchor_ms: now_ms(),
             loop_mode: LoopMode::Off,
@@ -227,8 +216,16 @@ impl MockSession {
             ),
             format!(
                 "封面：{}；歌词：{}",
-                if st.config.with_artwork { "生成 PNG" } else { "不生成" },
-                if st.config.with_lyrics { "生成 LRC" } else { "不生成" }
+                if st.config.with_artwork {
+                    "生成 PNG"
+                } else {
+                    "不生成"
+                },
+                if st.config.with_lyrics {
+                    "生成 LRC"
+                } else {
+                    "不生成"
+                }
             ),
         ]
     }
@@ -337,7 +334,10 @@ impl MockSession {
                 } else {
                     PlaybackState::Playing
                 };
-                Ok(ControlOutcome::ok_effective(name, format!("{:?}", st.state)))
+                Ok(ControlOutcome::ok_effective(
+                    name,
+                    format!("{:?}", st.state),
+                ))
             }
             TransportCommand::Stop => {
                 st.state = PlaybackState::Stopped;
@@ -349,7 +349,10 @@ impl MockSession {
                 st.track_index = st.track_index.wrapping_add(1);
                 st.position_ms = 0;
                 st.anchor_ms = now;
-                Ok(ControlOutcome::ok_effective(name, format!("曲目 #{}", st.track_index)))
+                Ok(ControlOutcome::ok_effective(
+                    name,
+                    format!("曲目 #{}", st.track_index),
+                ))
             }
             TransportCommand::Previous => {
                 // 通用语义：播过 3 秒先回到本曲开头，否则回上一首
@@ -370,7 +373,10 @@ impl MockSession {
                 }
                 st.position_ms = target.max(0) as u64;
                 st.anchor_ms = now;
-                Ok(ControlOutcome::ok_effective(name, format!("{:.1}s", st.position_ms as f64 / 1000.0)))
+                Ok(ControlOutcome::ok_effective(
+                    name,
+                    format!("{:.1}s", st.position_ms as f64 / 1000.0),
+                ))
             }
             TransportCommand::SeekBy { delta_ms } => {
                 let cur = st.current_position(now) as i64;
@@ -380,7 +386,10 @@ impl MockSession {
                 }
                 st.position_ms = target.max(0) as u64;
                 st.anchor_ms = now;
-                Ok(ControlOutcome::ok_effective(name, format!("{:.1}s", st.position_ms as f64 / 1000.0)))
+                Ok(ControlOutcome::ok_effective(
+                    name,
+                    format!("{:.1}s", st.position_ms as f64 / 1000.0),
+                ))
             }
             TransportCommand::SetLoop { mode } => {
                 st.loop_mode = mode;
@@ -388,7 +397,10 @@ impl MockSession {
             }
             TransportCommand::CycleLoop => {
                 st.loop_mode = st.loop_mode.next();
-                Ok(ControlOutcome::ok_effective(name, format!("{:?}", st.loop_mode)))
+                Ok(ControlOutcome::ok_effective(
+                    name,
+                    format!("{:?}", st.loop_mode),
+                ))
             }
             TransportCommand::SetShuffle { on } => {
                 st.shuffle = on;
@@ -396,11 +408,17 @@ impl MockSession {
             }
             TransportCommand::ToggleShuffle => {
                 st.shuffle = !st.shuffle;
-                Ok(ControlOutcome::ok_effective(name, format!("{}", st.shuffle)))
+                Ok(ControlOutcome::ok_effective(
+                    name,
+                    format!("{}", st.shuffle),
+                ))
             }
             TransportCommand::SetVolume { volume } => {
                 st.volume = volume.clamp(0.0, 1.0);
-                Ok(ControlOutcome::ok_effective(name, format!("{:.2}", st.volume)))
+                Ok(ControlOutcome::ok_effective(
+                    name,
+                    format!("{:.2}", st.volume),
+                ))
             }
             TransportCommand::SetMute { muted } => {
                 st.muted = muted;
@@ -411,7 +429,10 @@ impl MockSession {
                 st.position_ms = pos;
                 st.anchor_ms = now;
                 st.rate = rate.clamp(0.1, 8.0);
-                Ok(ControlOutcome::ok_effective(name, format!("{:.2}", st.rate)))
+                Ok(ControlOutcome::ok_effective(
+                    name,
+                    format!("{:.2}", st.rate),
+                ))
             }
         }
     }
@@ -420,7 +441,11 @@ impl MockSession {
     pub fn set_config(&self, config: MockConfig) {
         let mut st = self.lock();
         st.config = config;
-        st.state = if st.config.playing { PlaybackState::Playing } else { PlaybackState::Paused };
+        st.state = if st.config.playing {
+            PlaybackState::Playing
+        } else {
+            PlaybackState::Paused
+        };
         st.position_ms = st.config.position_ms;
         st.anchor_ms = now_ms();
     }
@@ -490,7 +515,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(60)).await;
         let p3 = s.snapshot().await.unwrap().now.playback.position_ms;
         assert_eq!(p2, p3, "暂停后位置必须冻结");
-        assert_eq!(s.snapshot().await.unwrap().now.playback.state, PlaybackState::Paused);
+        assert_eq!(
+            s.snapshot().await.unwrap().now.playback.state,
+            PlaybackState::Paused
+        );
         s.control(TransportCommand::Play).await.unwrap();
         tokio::time::sleep(Duration::from_millis(60)).await;
         let p4 = s.snapshot().await.unwrap().now.playback.position_ms;
@@ -500,15 +528,23 @@ mod tests {
     #[tokio::test]
     async fn seek_by_moves_and_clamps() {
         let s = MockSession::new();
-        let out = s.control(TransportCommand::SeekBy { delta_ms: 30_000 }).await.unwrap();
+        let out = s
+            .control(TransportCommand::SeekBy { delta_ms: 30_000 })
+            .await
+            .unwrap();
         assert!(out.applied);
         let pos = s.snapshot().await.unwrap().now.playback.position_ms;
-        assert!((42_000..44_000).contains(&pos), "12s + 30s 应约等于 42s，实际 {pos}");
+        assert!(
+            (42_000..44_000).contains(&pos),
+            "12s + 30s 应约等于 42s，实际 {pos}"
+        );
         // 快退到负值应夹到 0。
         // 先暂停再断言：位置在播放中会从锚点外推，夹到 0 之后过 1ms 就会读到 1
         // —— 直接断言 == 0 会随机器快慢偶发失败（CI 上就抓到过）。
         s.control(TransportCommand::Pause).await.unwrap();
-        s.control(TransportCommand::SeekBy { delta_ms: -999_999 }).await.unwrap();
+        s.control(TransportCommand::SeekBy { delta_ms: -999_999 })
+            .await
+            .unwrap();
         assert_eq!(s.snapshot().await.unwrap().now.playback.position_ms, 0);
     }
 
@@ -527,13 +563,25 @@ mod tests {
     #[tokio::test]
     async fn loop_cycles_and_shuffle_toggles() {
         let s = MockSession::new();
-        assert_eq!(s.snapshot().await.unwrap().now.playback.loop_mode, LoopMode::Off);
+        assert_eq!(
+            s.snapshot().await.unwrap().now.playback.loop_mode,
+            LoopMode::Off
+        );
         s.control(TransportCommand::CycleLoop).await.unwrap();
-        assert_eq!(s.snapshot().await.unwrap().now.playback.loop_mode, LoopMode::Playlist);
+        assert_eq!(
+            s.snapshot().await.unwrap().now.playback.loop_mode,
+            LoopMode::Playlist
+        );
         s.control(TransportCommand::CycleLoop).await.unwrap();
-        assert_eq!(s.snapshot().await.unwrap().now.playback.loop_mode, LoopMode::Track);
+        assert_eq!(
+            s.snapshot().await.unwrap().now.playback.loop_mode,
+            LoopMode::Track
+        );
         s.control(TransportCommand::CycleLoop).await.unwrap();
-        assert_eq!(s.snapshot().await.unwrap().now.playback.loop_mode, LoopMode::Off);
+        assert_eq!(
+            s.snapshot().await.unwrap().now.playback.loop_mode,
+            LoopMode::Off
+        );
 
         s.control(TransportCommand::ToggleShuffle).await.unwrap();
         assert_eq!(s.snapshot().await.unwrap().now.playback.shuffle, Some(true));
@@ -542,9 +590,15 @@ mod tests {
     #[tokio::test]
     async fn volume_mute_and_rate_are_applied() {
         let s = MockSession::new();
-        s.control(TransportCommand::SetVolume { volume: 0.42 }).await.unwrap();
-        s.control(TransportCommand::SetMute { muted: true }).await.unwrap();
-        s.control(TransportCommand::SetRate { rate: 1.5 }).await.unwrap();
+        s.control(TransportCommand::SetVolume { volume: 0.42 })
+            .await
+            .unwrap();
+        s.control(TransportCommand::SetMute { muted: true })
+            .await
+            .unwrap();
+        s.control(TransportCommand::SetRate { rate: 1.5 })
+            .await
+            .unwrap();
         let pb = s.snapshot().await.unwrap().now.playback;
         assert_eq!(pb.volume, Some(0.42));
         assert_eq!(pb.muted, Some(true));
@@ -556,7 +610,11 @@ mod tests {
         let cfg = MockConfig::from_json(r#"{"title":"换首歌","durationMs":1000}"#).unwrap();
         assert_eq!(cfg.title, "换首歌");
         assert_eq!(cfg.duration_ms, 1000);
-        assert_eq!(cfg.artist, MockConfig::default().artist, "未指定的字段保持默认");
+        assert_eq!(
+            cfg.artist,
+            MockConfig::default().artist,
+            "未指定的字段保持默认"
+        );
         assert!(MockConfig::from_json("{not json}").is_err());
     }
 }

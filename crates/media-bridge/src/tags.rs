@@ -50,7 +50,10 @@ pub fn read_embedded(path: &Path) -> Result<Option<EmbeddedTags>> {
         Ok(t) => t,
         Err(e) => {
             // 解析失败：可能是容器格式不认识、也可能是文件坏了 —— 不当致命错误
-            return Err(BridgeError::other(format!("读取内嵌标签失败（{}）：{e}", path.display())));
+            return Err(BridgeError::other(format!(
+                "读取内嵌标签失败（{}）：{e}",
+                path.display()
+            )));
         }
     };
     let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) else {
@@ -64,7 +67,7 @@ pub fn read_embedded(path: &Path) -> Result<Option<EmbeddedTags>> {
         album_artist: tag.get_string(ItemKey::AlbumArtist).map(str::to_string),
         genre: tag.genre().map(|c| c.into_owned()),
         // Accessor 只有 date（没有 year）；date 是可能只带年份的 Timestamp
-        year: tag.date().map(|d| d.year.max(0) as u32),
+        year: tag.date().map(|d| d.year as u32),
         track_number: tag.track(),
         // Lyrics = 带时间轴的歌词（USLT / ©lyr / LYRICS）；UnsyncLyrics = 纯文本歌词
         lyrics: tag

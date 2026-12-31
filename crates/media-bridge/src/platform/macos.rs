@@ -169,7 +169,12 @@ fn cf_string(value: *const c_void) -> Option<String> {
         let len = CFStringGetLength(value).max(0);
         let cap = (len as usize).saturating_mul(4).clamp(64, 65_536) + 1;
         let mut buf = vec![0i8; cap];
-        if CFStringGetCString(value, buf.as_mut_ptr(), cap as isize, CF_STRING_ENCODING_UTF8) {
+        if CFStringGetCString(
+            value,
+            buf.as_mut_ptr(),
+            cap as isize,
+            CF_STRING_ENCODING_UTF8,
+        ) {
             Some(
                 std::ffi::CStr::from_ptr(buf.as_ptr())
                     .to_string_lossy()
@@ -191,7 +196,11 @@ fn cf_f64(value: *const c_void) -> Option<f64> {
             return None;
         }
         let mut out = 0f64;
-        if CFNumberGetValue(value, CF_NUMBER_FLOAT64, &mut out as *mut f64 as *mut c_void) {
+        if CFNumberGetValue(
+            value,
+            CF_NUMBER_FLOAT64,
+            &mut out as *mut f64 as *mut c_void,
+        ) {
             return Some(out);
         }
         let mut i = 0i64;
@@ -352,8 +361,7 @@ impl MacSession {
         out.push(if super::macos_helper::available() {
             "权限通道：经 /usr/bin/perl 读 MediaRemote（macOS 15.4+ 必需）".to_string()
         } else if super::macos_helper::embedded() {
-            "权限通道：未启用（本机没有 /usr/bin/perl）—— macOS 15.4+ 会读不到正在播放"
-                .to_string()
+            "权限通道：未启用（本机没有 /usr/bin/perl）—— macOS 15.4+ 会读不到正在播放".to_string()
         } else {
             "权限通道：未编入本产物（构建时未嵌入 helper）—— macOS 15.4+ 会读不到正在播放"
                 .to_string()
@@ -392,7 +400,11 @@ impl MacSession {
                 out.push(format!(
                     "封面：{}",
                     match &snap.artwork_raw {
-                        Some(a) => format!("{} 字节（自称 {}）", a.bytes.len(), a.mime_hint.as_deref().unwrap_or("未标注")),
+                        Some(a) => format!(
+                            "{} 字节（自称 {}）",
+                            a.bytes.len(),
+                            a.mime_hint.as_deref().unwrap_or("未标注")
+                        ),
                         None => "播放器未提供".to_string(),
                     }
                 ));
@@ -418,17 +430,28 @@ impl MacSession {
         if super::macos_helper::available() {
             // 封面只在「换曲那一拍」取：封面动辄几百 KB，例行轮询不该每秒搬一次；
             // service 层的「永不降级」会保留同一首的上一张封面。
-            let last = self.inner.last_track_id.lock().map(|t| t.clone()).unwrap_or_default();
-            let fetched = self.inner.artwork_for.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let last = self
+                .inner
+                .last_track_id
+                .lock()
+                .map(|t| t.clone())
+                .unwrap_or_default();
+            let fetched = self
+                .inner
+                .artwork_for
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let with_artwork = last.is_empty() || fetched != last;
             match super::macos_helper::snapshot_blocking(with_artwork, now) {
                 Ok(raw) => {
                     let id = raw.track_id().to_string();
                     if !id.is_empty() {
-                        if with_artwork && raw.artwork_raw.is_some() {
-                            if let Ok(mut w) = self.inner.artwork_for.write() {
-                                *w = id.clone();
-                            }
+                        if with_artwork
+                            && raw.artwork_raw.is_some()
+                            && let Ok(mut w) = self.inner.artwork_for.write()
+                        {
+                            *w = id.clone();
                         }
                         if let Ok(mut t) = self.inner.last_track_id.lock() {
                             *t = id;
@@ -443,12 +466,13 @@ impl MacSession {
                 }
             }
         }
-        let api = self
-            .inner
-            .api()
-            .ok_or_else(|| BridgeError::unavailable("MediaRemote 不可用（需要 macOS 12+ 且非沙箱进程）"))?;
+        let api = self.inner.api().ok_or_else(|| {
+            BridgeError::unavailable("MediaRemote 不可用（需要 macOS 12+ 且非沙箱进程）")
+        })?;
         if !api.all_present() {
-            return Err(BridgeError::unavailable("MediaRemote 缺少 MRMediaRemoteGetNowPlayingInfo"));
+            return Err(BridgeError::unavailable(
+                "MediaRemote 缺少 MRMediaRemoteGetNowPlayingInfo",
+            ));
         }
         // 必须先注册成客户端（对老系统上是充分条件；macOS 15.4+ 靠下面的 helper 路径）
         self.inner.ensure_registered();
@@ -458,7 +482,9 @@ impl MacSession {
         // 1) now-playing 字典（解析在 block 回调里做：CFDictionary 只在回调期间有效）
         let parsed = self
             .inner
-            .call_dict(api.get_now_playing_info, move |dict| parse_info_dict(dict, &keys))
+            .call_dict(api.get_now_playing_info, move |dict| {
+                parse_info_dict(dict, &keys)
+            })
             .unwrap_or_default();
 
         if !parsed.has_any() {
@@ -474,7 +500,7 @@ impl MacSession {
         // 3) 能力（播放器自报支持的媒体命令）
         let commands = if api.get_supported_commands != 0 {
             self.inner
-                .call_array(api.get_supported_commands, |arr| array_of_i64(arr))
+                .call_array(api.get_supported_commands, array_of_i64)
                 .unwrap_or_default()
         } else {
             Vec::new()
@@ -484,7 +510,10 @@ impl MacSession {
         self.inner.refresh_app(&parsed.content_id);
 
         let app = self.inner.app.read().map(|g| g.clone()).unwrap_or_default();
-        let duration_ms = parsed.duration_s.map(|s| (s.max(0.0) * 1000.0) as u64).unwrap_or(0);
+        let duration_ms = parsed
+            .duration_s
+            .map(|s| (s.max(0.0) * 1000.0) as u64)
+            .unwrap_or(0);
         // 位置优先级：CalculatedElapsedTime（系统算好的当前值）> ElapsedTime（配 Timestamp 外推）
         let (position_ms, position_source, updated_at_ms) = match parsed.calculated_elapsed_s {
             Some(s) => ((s.max(0.0) * 1000.0) as u64, PositionSource::Polled, now),
@@ -512,7 +541,10 @@ impl MacSession {
             rate: parsed.rate.unwrap_or(1.0),
             volume: None,
             muted: None,
-            loop_mode: parsed.repeat_raw.map(repeat_raw_to_loop).unwrap_or(LoopMode::Unknown),
+            loop_mode: parsed
+                .repeat_raw
+                .map(repeat_raw_to_loop)
+                .unwrap_or(LoopMode::Unknown),
             shuffle: parsed.shuffle_raw.map(|v| v != 0),
             updated_at_ms,
         };
@@ -542,7 +574,7 @@ impl MacSession {
                 pid: app.pid,
                 // MediaRemote 不提供本地文件路径 —— 内嵌歌词/内嵌封面这条路在 macOS 上走不通
                 file_path: None,
-                url: parsed.artwork_url.clone(),
+                url: None,
             },
         };
         if !track.has_content() {
@@ -555,7 +587,12 @@ impl MacSession {
         // 5) 封面
         if let Some(data) = parsed.artwork_data {
             raw.artwork_raw = Some(RawArtwork {
-                key: raw.now.track.as_ref().map(|t| t.id.clone()).unwrap_or_default(),
+                key: raw
+                    .now
+                    .track
+                    .as_ref()
+                    .map(|t| t.id.clone())
+                    .unwrap_or_default(),
                 mime_hint: parsed.artwork_mime,
                 bytes: data,
                 origin: ArtworkOrigin::Player,
@@ -563,9 +600,7 @@ impl MacSession {
             });
         } else if let Some(url) = parsed.artwork_url {
             // 少数播放器只给远端地址：交给服务层去下载（这里不做网络 IO）
-            raw.now.track.as_mut().map(|t| {
-                t.source.url = Some(url.clone());
-            });
+            raw.artwork_url = Some(url);
         }
         Ok(raw)
     }
@@ -622,7 +657,11 @@ impl MacSession {
                 } else {
                     ControlOutcome::rejected(
                         cmd.name(),
-                        format!("播放器未响应 seek（目标 {:.1}s，回读 {:.1}s）", target, after / 1000.0),
+                        format!(
+                            "播放器未响应 seek（目标 {:.1}s，回读 {:.1}s）",
+                            target,
+                            after / 1000.0
+                        ),
                     )
                 })
             }
@@ -645,14 +684,21 @@ impl MacSession {
                 } else {
                     ControlOutcome::rejected(
                         cmd.name(),
-                        format!("播放器未响应快进/快退（目标 {:.1}s，回读 {:.1}s）", target as f64 / 1000.0, after / 1000.0),
+                        format!(
+                            "播放器未响应快进/快退（目标 {:.1}s，回读 {:.1}s）",
+                            target as f64 / 1000.0,
+                            after / 1000.0
+                        ),
                     )
                 })
             }
 
             TransportCommand::CycleLoop => {
                 if !send(7) {
-                    return Ok(ControlOutcome::rejected(cmd.name(), "播放器不支持切换循环模式"));
+                    return Ok(ControlOutcome::rejected(
+                        cmd.name(),
+                        "播放器不支持切换循环模式",
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(90));
                 let after = self.read_repeat_raw().map(repeat_raw_to_loop);
@@ -664,12 +710,17 @@ impl MacSession {
 
             TransportCommand::ToggleShuffle => {
                 if !send(6) {
-                    return Ok(ControlOutcome::rejected(cmd.name(), "播放器不支持切换随机播放"));
+                    return Ok(ControlOutcome::rejected(
+                        cmd.name(),
+                        "播放器不支持切换随机播放",
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(90));
                 let after = self.read_shuffle_raw();
                 Ok(match after {
-                    Some(v) => ControlOutcome::ok_effective(cmd.name(), format!("shuffle={}", v != 0)),
+                    Some(v) => {
+                        ControlOutcome::ok_effective(cmd.name(), format!("shuffle={}", v != 0))
+                    }
                     None => ControlOutcome::ok(cmd.name()),
                 })
             }
@@ -693,9 +744,14 @@ impl MacSession {
     }
 
     fn set_elapsed(&self, seconds: f64) -> Result<()> {
-        let api = self.inner.api().ok_or_else(|| BridgeError::unavailable("MediaRemote 不可用"))?;
+        let api = self
+            .inner
+            .api()
+            .ok_or_else(|| BridgeError::unavailable("MediaRemote 不可用"))?;
         if api.set_elapsed_time == 0 {
-            return Err(BridgeError::NotSupported("MediaRemote 没有 MRMediaRemoteSetElapsedTime".into()));
+            return Err(BridgeError::NotSupported(
+                "MediaRemote 没有 MRMediaRemoteSetElapsedTime".into(),
+            ));
         }
         unsafe {
             let f: unsafe extern "C" fn(f64) = std::mem::transmute(api.set_elapsed_time);
@@ -707,13 +763,19 @@ impl MacSession {
 
     /// 设定循环模式：先直接写、回读校验，不成立就用「切换循环模式」轮转逼近。
     fn set_loop(&self, target: LoopMode) -> Result<ControlOutcome> {
-        let api = self.inner.api().ok_or_else(|| BridgeError::unavailable("MediaRemote 不可用"))?;
+        let api = self
+            .inner
+            .api()
+            .ok_or_else(|| BridgeError::unavailable("MediaRemote 不可用"))?;
         let want = match target {
             LoopMode::Off => 0i64,
             LoopMode::Track => 1,    // MPRepeatTypeOne
             LoopMode::Playlist => 2, // MPRepeatTypeAll
             LoopMode::Unknown => {
-                return Ok(ControlOutcome::rejected("set-loop", "不支持把循环模式设为 unknown"))
+                return Ok(ControlOutcome::rejected(
+                    "set-loop",
+                    "不支持把循环模式设为 unknown",
+                ));
             }
         };
         if api.set_repeat_mode != 0 {
@@ -724,7 +786,10 @@ impl MacSession {
             self.inner.commands_sent.fetch_add(1, Ordering::Relaxed);
             std::thread::sleep(Duration::from_millis(90));
             if self.read_repeat_raw() == Some(want) {
-                return Ok(ControlOutcome::ok_effective("set-loop", format!("loop={target:?}")));
+                return Ok(ControlOutcome::ok_effective(
+                    "set-loop",
+                    format!("loop={target:?}"),
+                ));
             }
         }
         // 兜底：用「切换循环模式」命令轮转（最多 3 步，回到原点即放弃）
@@ -738,7 +803,10 @@ impl MacSession {
                 self.inner.commands_sent.fetch_add(1, Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(90));
                 if self.read_repeat_raw() == Some(want) {
-                    return Ok(ControlOutcome::ok_effective("set-loop", format!("loop={target:?}")));
+                    return Ok(ControlOutcome::ok_effective(
+                        "set-loop",
+                        format!("loop={target:?}"),
+                    ));
                 }
             }
         }
@@ -750,7 +818,10 @@ impl MacSession {
 
     /// 设定随机播放：同上，先写后验、退回轮转。
     fn set_shuffle(&self, on: bool) -> Result<ControlOutcome> {
-        let api = self.inner.api().ok_or_else(|| BridgeError::unavailable("MediaRemote 不可用"))?;
+        let api = self
+            .inner
+            .api()
+            .ok_or_else(|| BridgeError::unavailable("MediaRemote 不可用"))?;
         // MPShuffleTypeOff = 0，MPShuffleTypeItems = 1
         let want = if on { 1i64 } else { 0 };
         if api.set_shuffle_mode != 0 {
@@ -761,7 +832,10 @@ impl MacSession {
             self.inner.commands_sent.fetch_add(1, Ordering::Relaxed);
             std::thread::sleep(Duration::from_millis(90));
             if self.read_shuffle_raw().map(|v| v != 0) == Some(on) {
-                return Ok(ControlOutcome::ok_effective("set-shuffle", format!("shuffle={on}")));
+                return Ok(ControlOutcome::ok_effective(
+                    "set-shuffle",
+                    format!("shuffle={on}"),
+                ));
             }
         }
         if api.send_command != 0 {
@@ -774,7 +848,10 @@ impl MacSession {
                 self.inner.commands_sent.fetch_add(1, Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(90));
                 if self.read_shuffle_raw().map(|v| v != 0) == Some(on) {
-                    return Ok(ControlOutcome::ok_effective("set-shuffle", format!("shuffle={on}")));
+                    return Ok(ControlOutcome::ok_effective(
+                        "set-shuffle",
+                        format!("shuffle={on}"),
+                    ));
                 }
             }
         }
@@ -849,7 +926,10 @@ fn control_result(action: &str, sent: bool) -> ControlOutcome {
     if sent {
         ControlOutcome::ok(action)
     } else {
-        ControlOutcome::rejected(action, "MediaRemote 没有 MRMediaRemoteSendCommand（无法发送传输控制）")
+        ControlOutcome::rejected(
+            action,
+            "MediaRemote 没有 MRMediaRemoteSendCommand（无法发送传输控制）",
+        )
     }
 }
 
@@ -928,7 +1008,9 @@ struct ParsedDict {
 
 impl ParsedDict {
     fn has_any(&self) -> bool {
-        !self.title.trim().is_empty() || !self.artist.trim().is_empty() || !self.content_id.is_empty()
+        !self.title.trim().is_empty()
+            || !self.artist.trim().is_empty()
+            || !self.content_id.is_empty()
     }
 }
 
@@ -1051,7 +1133,7 @@ macro_rules! mr_call {
 impl Inner {
     /// 解析 `dlopen` 出来的符号表（只做一次）。
     fn api(&self) -> Option<Api> {
-        *self.api.get_or_init(|| load_api())
+        *self.api.get_or_init(load_api)
     }
 
     /// 解析 now-playing 字典里的键（只做一次）。
@@ -1194,16 +1276,13 @@ impl Inner {
 fn dlopen_media_remote() -> Option<*mut c_void> {
     static HANDLE: OnceLock<SendPtr> = OnceLock::new();
     let ptr = HANDLE.get_or_init(|| {
-        let path = CString::new("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote")
-            .unwrap_or_default();
+        let path =
+            CString::new("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote")
+                .unwrap_or_default();
         SendPtr::new(unsafe { dlopen(path.as_ptr(), RTLD_NOW) })
     });
     let handle = ptr.get::<c_void>() as *mut c_void;
-    if handle.is_null() {
-        None
-    } else {
-        Some(handle)
-    }
+    if handle.is_null() { None } else { Some(handle) }
 }
 
 /// 解析全部需要的符号。
@@ -1227,11 +1306,8 @@ fn load_api() -> Option<Api> {
         set_shuffle_mode: sym("MRMediaRemoteSetShuffleMode"),
         register: sym("MRMediaRemoteRegisterForNowPlayingNotifications"),
     };
-    if api.all_present() {
-        Some(api)
-    } else {
-        Some(api) // 关键符号缺失时也要保留（status 里会说明缺什么）
-    }
+    // 保留部分可用的 API，让 status 能报告缺失的符号。
+    Some(api)
 }
 
 #[cfg(test)]
@@ -1248,7 +1324,11 @@ mod tests {
             value_cb: *const c_void,
         ) -> *mut c_void;
         fn CFDictionarySetValue(dict: *mut c_void, key: *const c_void, value: *const c_void);
-        fn CFStringCreateWithCString(alloc: *const c_void, s: *const c_char, enc: u32) -> *mut c_void;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            s: *const c_char,
+            enc: u32,
+        ) -> *mut c_void;
         fn CFNumberCreate(alloc: *const c_void, t: isize, value: *const c_void) -> *mut c_void;
         fn CFDataCreate(alloc: *const c_void, bytes: *const u8, len: isize) -> *mut c_void;
         fn CFArrayCreate(
@@ -1285,7 +1365,13 @@ mod tests {
     }
 
     fn cfn_i64(v: i64) -> *mut c_void {
-        unsafe { CFNumberCreate(std::ptr::null(), CF_NUMBER_SINT64, &v as *const i64 as *const c_void) }
+        unsafe {
+            CFNumberCreate(
+                std::ptr::null(),
+                CF_NUMBER_SINT64,
+                &v as *const i64 as *const c_void,
+            )
+        }
     }
 
     /// 用真实的 CF 类型造一个 now-playing 字典。
@@ -1340,12 +1426,9 @@ mod tests {
             (keys.shuffle, cfn_i64(0)),
             (keys.content_id, cfs("test-content-id")),
             (keys.artwork_mime, cfs("image/jpeg")),
-            (
-                keys.artwork_data,
-                unsafe {
-                    CFDataCreate(std::ptr::null(), artwork.as_ptr(), artwork.len() as isize)
-                },
-            ),
+            (keys.artwork_data, unsafe {
+                CFDataCreate(std::ptr::null(), artwork.as_ptr(), artwork.len() as isize)
+            }),
         ]);
         // 解析必须在「字典有效」的范围内进行（真实代码在 block 回调里做的就是这件事）
         let parsed = parse_info_dict(dict, &keys);
@@ -1366,7 +1449,10 @@ mod tests {
         assert_eq!(parsed.artwork_data.as_deref(), Some(&artwork[..]));
         assert!(parsed.has_any());
         // 原始值 1 = MPRepeatTypeOne（依据 MPRemoteControlTypes.h）→ 单曲循环
-        assert_eq!(repeat_raw_to_loop(parsed.repeat_raw.unwrap()), LoopMode::Track);
+        assert_eq!(
+            repeat_raw_to_loop(parsed.repeat_raw.unwrap()),
+            LoopMode::Track
+        );
     }
 
     #[test]
@@ -1439,9 +1525,15 @@ mod tests {
         let caps = caps_from_commands(&[0, 1, 3, 4, 5], true);
         assert!(caps.play && caps.pause && caps.next && caps.previous);
         assert!(caps.toggle, "同时有 play/pause 应推出 toggle");
-        assert!(!caps.set_loop, "没报 AdvanceRepeatMode 就不该声称支持循环设置");
+        assert!(
+            !caps.set_loop,
+            "没报 AdvanceRepeatMode 就不该声称支持循环设置"
+        );
         assert!(!caps.set_shuffle);
-        assert!(caps.seek_absolute, "seek 由 SetElapsedTime 实现，能力位乐观给 true");
+        assert!(
+            caps.seek_absolute,
+            "seek 由 SetElapsedTime 实现，能力位乐观给 true"
+        );
     }
 
     #[test]
@@ -1453,7 +1545,7 @@ mod tests {
 
     #[test]
     fn no_media_means_no_capabilities() {
-        assert_eq!(caps_from_commands(&[0, 1, 2, 3, 4, 5, 6, 7], false).play, false);
+        assert!(!caps_from_commands(&[0, 1, 2, 3, 4, 5, 6, 7], false).play);
     }
 
     #[test]
@@ -1465,9 +1557,15 @@ mod tests {
 
     #[test]
     fn symbol_report_lists_missing() {
-        let api = Api { get_now_playing_info: 1, ..Default::default() };
+        let api = Api {
+            get_now_playing_info: 1,
+            ..Default::default()
+        };
         let r = symbol_report(&api);
-        assert!(r.contains("GetNowPlayingInfo") == false, "已具备的符号不该出现在缺失列表");
+        assert!(
+            !r.contains("GetNowPlayingInfo"),
+            "已具备的符号不该出现在缺失列表"
+        );
         assert!(r.contains("SendCommand"));
     }
 }

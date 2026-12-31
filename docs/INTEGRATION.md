@@ -138,13 +138,15 @@ async fn media_control(bridge: tauri::State<'_, Arc<MediaBridge>>, action: Strin
 ## 3. 浏览器 / 沙箱页面：本地 HTTP + SSE
 
 ```bash
-media-bridge serve --http 127.0.0.1:8765 --pcm      # --pcm 想拿原始音频时加
+media-bridge serve --http 127.0.0.1:8765 --cors https://app.example.com --pcm      # --pcm 想拿原始音频时加
 ```
 
 ```js
 // 一次性取
 const now = await (await fetch('http://127.0.0.1:8765/v1/now')).json();
-document.querySelector('img.cover').src = 'http://127.0.0.1:8765/v1/artwork';
+const cover = document.querySelector('img.cover');
+cover.crossOrigin = 'anonymous';
+if (now.track?.artwork?.httpPath) cover.src = 'http://127.0.0.1:8765' + now.track.artwork.httpPath;
 
 // 持续订阅（SSE 最省事；要双向就用 /v1/ws）
 const es = new EventSource('http://127.0.0.1:8765/v1/events?events=track,playback,lyrics&spectrumMs=80');
@@ -160,10 +162,8 @@ await fetch('http://127.0.0.1:8765/v1/control', {
 });
 ```
 
-关于沙箱页面（本项目的实际场景）：**中间件本身就是另一个 loopback 源**，
-所以「不透明源 / 沙箱 iframe 拿不到宿主能力头」的问题在这里天然不存在 ——
-页面直接对我们这台服务器发请求即可，不需要经过宿主的任何桥。
-CORS 默认放开，正是为了这件事。
+请将 `https://app.example.com` 换成实际网页来源。沙箱页面若使用不透明来源，建议由宿主通过 stdio 代理。
+设置 `MB_HTTP_TOKEN` 后，原生 EventSource、WebSocket 和图片标签无法自定义 Authorization 请求头，可通过受信宿主代理接入。
 
 需要**原始音频**（自己做 FFT / 语音分析 / 录一段）时：
 
@@ -217,7 +217,7 @@ function toLegacyWire(now) {
 同时可以顺手拿掉现有实现里的三处妥协（都在新实现里解决了）：
 
 1. **封面每秒重写**：`takeArtworkMac` 靠 key 去重 + 一次 `media-control get`。
-   新实现里封面按内容指纹命名，`key` 不变就不碰磁盘。
+   新实现里封面按内容指纹命名，键和图片字节不变就复用缓存文件。
 2. **Windows 的媒体集成留待二期**：GSMTC 后端已经就绪。
 3. **音频权限与依赖**：改用 native 采集（macOS tap / WASAPI loopback），
    少一层「先 brew install / 先开立体声混音」的用户教育成本。

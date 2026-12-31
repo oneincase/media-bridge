@@ -23,8 +23,8 @@
 //! （16 kHz → bin 15.625 Hz、窗长 64 ms，与 dsh 老实现同参数）、起点
 //! `BIN_LO=2` = 31.25 Hz（跳过 DC 与 20-30 Hz 次声），最高约 5.7 kHz。
 
-use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
+use rustfft::num_complex::Complex;
 use std::sync::Arc;
 
 use crate::types::SPECTRUM_BANDS;
@@ -67,8 +67,10 @@ impl SpectrumAnalyzer {
         let usable = half as f64 * USABLE_RATIO;
         let edges = (0..SPECTRUM_BANDS)
             .map(|b| {
-                let x0 = BIN_LO as f64 + (usable * (b as f64 / SPECTRUM_BANDS as f64).powi(2)).floor();
-                let x1 = BIN_LO as f64 + (usable * ((b + 1) as f64 / SPECTRUM_BANDS as f64).powi(2)).floor();
+                let x0 =
+                    BIN_LO as f64 + (usable * (b as f64 / SPECTRUM_BANDS as f64).powi(2)).floor();
+                let x1 = BIN_LO as f64
+                    + (usable * ((b + 1) as f64 / SPECTRUM_BANDS as f64).powi(2)).floor();
                 let f0 = x0 as usize;
                 let f1 = (x1 as usize).max(f0 + 1).min(half);
                 (f0.min(half.saturating_sub(1)), f1)
@@ -95,7 +97,8 @@ impl SpectrumAnalyzer {
             slot.re = v * self.hann[i];
             slot.im = 0.0;
         }
-        self.fft.process_with_scratch(&mut self.fft_buf, &mut self.scratch);
+        self.fft
+            .process_with_scratch(&mut self.fft_buf, &mut self.scratch);
 
         let norm = 1.0 / FFT_N as f64;
         let half = FFT_N / 2;
@@ -103,7 +106,8 @@ impl SpectrumAnalyzer {
             let mut peak = 0.0f64;
             for f in f0..f1.min(half) {
                 let c = self.fft_buf[f];
-                let mag = ((c.re as f64) * (c.re as f64) + (c.im as f64) * (c.im as f64)).sqrt() * norm;
+                let mag =
+                    ((c.re as f64) * (c.re as f64) + (c.im as f64) * (c.im as f64)).sqrt() * norm;
                 if mag > peak {
                     peak = mag;
                 }
@@ -129,7 +133,11 @@ impl SpectrumAnalyzer {
             0.0
         };
         let peak = out.iter().copied().max().unwrap_or(0);
-        SpectrumStats { rms, peak, input_peak: max_abs }
+        SpectrumStats {
+            rms,
+            peak,
+            input_peak: max_abs,
+        }
     }
 }
 
@@ -176,7 +184,10 @@ mod tests {
         let mut a = SpectrumAnalyzer::new();
         let mut bands = [0u8; SPECTRUM_BANDS];
         let stats = a.analyze(&vec![0.0f32; FFT_N], &mut bands);
-        assert!(bands.iter().all(|&b| b == 0), "静音应为全 0，实际 {bands:?}");
+        assert!(
+            bands.iter().all(|&b| b == 0),
+            "静音应为全 0，实际 {bands:?}"
+        );
         assert_eq!(stats.peak, 0);
         assert_eq!(stats.rms, 0.0);
     }
@@ -203,14 +214,21 @@ mod tests {
             .map(|(i, _)| i)
             .unwrap();
         // 1000Hz @16k → bin 64 → 二次分箱落在第 26 段
-        assert_eq!(max_band, 26, "1kHz 应落在第 26 段，实际 {max_band}（bands={bands:?}）");
+        assert_eq!(
+            max_band, 26,
+            "1kHz 应落在第 26 段，实际 {max_band}（bands={bands:?}）"
+        );
         assert!(
             bands[26] > 180,
             "满幅正弦的第 26 段应接近满格，实际 {}",
             bands[26]
         );
         assert!(stats.input_peak > 0.9 && stats.input_peak <= 1.0);
-        assert!(stats.rms > 0.5, "满幅正弦 RMS 应明显大于 0，实际 {}", stats.rms);
+        assert!(
+            stats.rms > 0.5,
+            "满幅正弦 RMS 应明显大于 0，实际 {}",
+            stats.rms
+        );
     }
 
     /// 第 0 段必须落在**可听的低音区**：按第 0 段取值的音谱组件（`Bar Count=1` 的
@@ -248,7 +266,11 @@ mod tests {
         a.analyze(&tone(100.0, ANALYSIS_RATE as f64, FFT_N, 1.0), &mut low);
         a.analyze(&tone(4000.0, ANALYSIS_RATE as f64, FFT_N, 1.0), &mut high);
         let argmax = |b: &[u8; SPECTRUM_BANDS]| {
-            b.iter().enumerate().max_by_key(|(_, v)| *v).map(|(i, _)| i).unwrap()
+            b.iter()
+                .enumerate()
+                .max_by_key(|(_, v)| *v)
+                .map(|(i, _)| i)
+                .unwrap()
         };
         let lo_band = argmax(&low);
         let hi_band = argmax(&high);

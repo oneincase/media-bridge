@@ -45,8 +45,9 @@ media-bridge serve            # 或 media-bridge serve --stdio（等价）
 `GET /v1/now?interpolate=false`、`GET /v1/lyrics?online=true`
 
 - 错误映射：`no-media` → 404，`protocol` → 400，`unsupported`/`unavailable`/`denied`/`not-supported` → 503，其余 → 500。
-- **CORS 默认放开**（`--cors '*'`）。默认只绑 `127.0.0.1`；绑到非回环地址会打警告。
-  收紧用 `--cors off` 或 `--cors https://your.origin`。
+- 默认监听回环地址，`--cors off` 拒绝带 Origin 的请求。浏览器需用 `--cors https://app.example.com` 指定来源，多个来源用逗号分隔。请求和 WebSocket 升级均先检查来源，拒绝时返回 403。显式指定 `--cors '*'` 允许任意来源。带 Sec-Fetch-Site 却没有 Origin 的请求会被拒绝，图片标签请设置 `crossorigin="anonymous"`。
+- 本机原生客户端默认可直接访问。若需限制其他本机进程，请设置环境变量 `MB_HTTP_TOKEN`。非回环监听必须设置此变量。使用不含空格的随机可见 ASCII 字符串，业务请求和 WS 握手携带 `Authorization: Bearer <令牌>`，缺失或错误返回 401。OPTIONS 预检仅检查来源。跨网络传输请通过 TLS 代理。
+- `--no-online` 同时关闭歌词和封面的网络请求。远端封面异步加载，首份快照可能没有图片，收到 artwork 事件后可重新读取。媒体 URL 不用于下载图片。
 - SSE 过滤：`?events=track,playback`；要频谱加 `&spectrumMs=100`（16–5000ms）。
   连接会发 `: keep-alive` 注释行防止中间层掐断。
 
@@ -114,7 +115,7 @@ media-bridge serve            # 或 media-bridge serve --stdio（等价）
       "width": 640, "height": 640,
       "origin": "player",
       "path": "/Users/me/Library/Caches/media-bridge/covers/cover-1a2b3c4d5e6f7788.jpg",
-      "httpPath": "/v1/artwork?v=99",
+      "httpPath": "/v1/artwork?v=cover-0032407a986d9f12",
       "sourceUrl": "https://…"
     },
     "lyrics": {
@@ -218,15 +219,15 @@ media-bridge serve            # 或 media-bridge serve --stdio（等价）
 {
   "outcome": {
     "action": "seek",
+    "accepted": true,
     "applied": true,
-    "reason": null,
-    "effective": "120.1s"
+    "effective": "120100ms"
   },
   "now": { …控制之后的完整快照… }
 }
 ```
 
-- `applied=false` 时**一定要看 `reason`**（能力位不支持 / 播放器拒绝 / 没媒体）。
+- `accepted` 表示平台后端接受了命令。`applied` 表示随后回读确认了目标状态。若已接受但未确认，请查看 `reason` 并跟踪后续事件，避免自动重发切换类命令。
 - `effective` 是回读到的实际值（例如 `set-loop` 之后播放器真正处于的模式），
   这是「真的生效了」的证据，不是回显。
 - 没有媒体时返回错误 `no-media`；命令参数不合法返回 `protocol`。

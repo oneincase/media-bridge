@@ -821,7 +821,7 @@ dependencies = [
  "dirs",
  "futures-util",
  "lofty",
- "media-bridge-mac-helper",
+ "media-bridge-mac-helper-host",
  "objc2",
  "rustfft",
  "serde",
@@ -839,6 +839,14 @@ dependencies = [
 [[package]]
 name = "media-bridge-mac-helper"
 version = "0.1.5"
+dependencies = [
+ "block2",
+ "serde_json",
+]
+
+[[package]]
+name = "media-bridge-mac-helper-host"
+version = "0.0.0"
 dependencies = [
  "block2",
  "serde_json",

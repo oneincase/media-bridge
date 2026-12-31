@@ -33,8 +33,8 @@ fn main() {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
     use std::time::Instant;
 
     use zbus::interface;
@@ -69,7 +69,11 @@ mod linux {
             if !self.playing.load(Ordering::Relaxed) {
                 return base;
             }
-            let anchor = self.anchor_at.lock().map(|g| *g).unwrap_or_else(|_| Instant::now());
+            let anchor = self
+                .anchor_at
+                .lock()
+                .map(|g| *g)
+                .unwrap_or_else(|_| Instant::now());
             let elapsed = anchor.elapsed().as_micros() as i64;
             (base + elapsed).min(self.duration_us)
         }
@@ -140,7 +144,10 @@ mod linux {
         fn next(&self) {
             self.track_no.fetch_add(1, Ordering::Relaxed);
             self.reanchor(0);
-            self.log_cmd("next", &format!("track={}", self.track_no.load(Ordering::Relaxed)));
+            self.log_cmd(
+                "next",
+                &format!("track={}", self.track_no.load(Ordering::Relaxed)),
+            );
         }
 
         fn previous(&self) {
@@ -154,7 +161,10 @@ mod linux {
         fn seek(&self, offset: i64) {
             let target = (self.position_us() + offset).clamp(0, self.duration_us);
             self.reanchor(target);
-            self.log_cmd("seek", &format!("offset={}us → {:.1}s", offset, target as f64 / 1e6));
+            self.log_cmd(
+                "seek",
+                &format!("offset={}us → {:.1}s", offset, target as f64 / 1e6),
+            );
         }
 
         /// MPRIS 的绝对定位：需要 trackid + 微秒。
@@ -184,12 +194,15 @@ mod linux {
 
         #[zbus(property)]
         fn loop_status(&self) -> String {
-            self.loop_status.lock().map(|g| g.clone()).unwrap_or_else(|_| "None".into())
+            self.loop_status
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "None".into())
         }
 
         #[zbus(property)]
         fn set_loop_status(&self, value: String) {
-            self.log_cmd("loop-status", &format!("{value}"));
+            self.log_cmd("loop-status", &value);
             if let Ok(mut g) = self.loop_status.lock() {
                 *g = value;
             }
@@ -323,11 +336,8 @@ mod linux {
             .object_server()
             .at("/org/mpris/MediaPlayer2", player)
             .await?;
-        let reply = connection
-            .request_name(bus_name.clone())
-            .await?;
-        // RequestName 的返回：1=PrimaryOwner 2=InQueue 3=Exists 4=AlreadyOwner
-        println!("READY bus={bus_name} reply={reply:?} trackid={TRACK_ID}");
+        connection.request_name(bus_name.clone()).await?;
+        println!("READY bus={bus_name} reply=() trackid={TRACK_ID}");
 
         // 等 Ctrl-C / SIGTERM
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

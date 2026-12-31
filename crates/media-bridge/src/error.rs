@@ -46,7 +46,10 @@ impl BridgeError {
     /// 这个错误是否代表「环境问题，用户能做点什么」——
     /// 只有这类才值得在 UI 里弹提示，其余归为「此次失败，稍后重试」。
     pub fn is_user_actionable(&self) -> bool {
-        matches!(self, Self::Unavailable(_) | Self::Denied(_) | Self::Unsupported(_))
+        matches!(
+            self,
+            Self::Unavailable(_) | Self::Denied(_) | Self::Unsupported(_)
+        )
     }
 
     pub fn other(msg: impl Into<String>) -> Self {

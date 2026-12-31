@@ -12,16 +12,28 @@ check() { if [ "$1" -ne 0 ]; then printf '\033[31m✗ %s\033[0m\n' "$2"; fails=$
 
 # 跑测试并汇总所有 test binary 的结果（只 tail 会漏掉别的 target）
 run_tests() {
-  local out
-  out=$(cargo test "$@" 2>&1)
-  echo "$out" | grep -E "^test result" | sed 's/^/  /'
-  echo "$out" | grep -E "^test result" | awk '{p+=$4; f+=$6} END {printf "  合计：passed=%d failed=%d\n", p, f; exit (f>0 ? 1 : 0)}'
+  local out rc
+  out=$(cargo test --locked "$@" 2>&1)
+  rc=$?
+  # Cargo 在文件名冲突时仍可能返回 0，必须在汇总前检查原始输出。
+  if grep -Fq 'output filename collision' <<< "$out"; then
+    printf '%s\n' "$out" >&2
+    return 1
+  fi
+  if [ "$rc" -ne 0 ]; then
+    printf '%s\n' "$out" >&2
+    return "$rc"
+  fi
+  printf '%s\n' "$out" | awk '/^test result/ {print "  " $0; n++; p+=$4; f+=$6}
+    END {printf "  合计：passed=%d failed=%d\n", p, f; exit (!n || f>0)}'
 }
 
 step "本机单元 + 集成测试（默认 feature）"
 run_tests; check "$?" "cargo test"
+step "无默认 feature 测试"
+run_tests --no-default-features; check "$?" "cargo test --no-default-features"
 step "全部 feature 测试"
-run_tests --features embedded,online; check "$?" "cargo test --features embedded,online"
+run_tests --workspace --all-features; check "$?" "cargo test --workspace --all-features"
 
 # 注意：这里**不能**用 --all-features 交叉检查 —— `online` 依赖的 ureq 会拉进 ring，
 # 而 ring 的构建脚本需要目标平台的 C 工具链（在 macOS 上交叉编译 ring 到 Windows/Linux 会失败）。
@@ -32,28 +44,41 @@ for target in x86_64-pc-windows-msvc x86_64-unknown-linux-gnu aarch64-unknown-li
     echo "（未安装该 target，跳过：rustup target add $target）"
     continue
   fi
-  cargo check --target "$target" --all-targets 2>&1 | tail -1
-  cargo check --target "$target" --all-targets --features embedded 2>&1 | tail -1
+  cargo check --locked --target "$target" --all-targets
   check "$?" "cargo check --target $target"
+  cargo check --locked --target "$target" --all-targets --features embedded
+  check "$?" "cargo check --target $target --features embedded"
 done
 
 if [ "$#" -gt 0 ]; then
   step "真机自检"
-  cargo build --release >/dev/null 2>&1 || { check 1 "release 构建"; exit $fails; }
+  cargo build --locked --release >/dev/null 2>&1 || { check 1 "release 构建"; exit $fails; }
   BIN=./target/release/media-bridge
   $BIN diagnose
   check "$?" "diagnose"
   if [ "$(uname)" = "Darwin" ]; then
     step "采集链路（放 1kHz 测试音 6 秒，然后核对频谱段）"
-    TONE=$(mktemp -t mb-tone).wav
-    ffmpeg -y -v error -f lavfi -i "sine=frequency=1000:duration=6" -ar 48000 -ac 2 "$TONE"
-    (afplay -v 0.3 "$TONE" >/dev/null 2>&1 &)
-    sleep 1
-    $BIN capture 2 --pcm --out /tmp/mb-verify.wav
-    $BIN spectrum --wav /tmp/mb-verify.wav | grep -E "峰值段|帧 0"
-    echo "（预期：峰值段 = 26，即 1kHz 在 16kHz 分析下的位置）"
-    pkill -f afplay 2>/dev/null
-    rm -f "$TONE"
+    verify_tone() (
+      work=$(mktemp -d) || exit 1
+      player=""
+      cleanup() {
+        if [ -n "$player" ]; then
+          kill "$player" 2>/dev/null || true
+          wait "$player" 2>/dev/null || true
+        fi
+        rm -rf "$work"
+      }
+      trap cleanup EXIT
+      ffmpeg -y -v error -f lavfi -i "sine=frequency=1000:duration=6" -ar 48000 -ac 2 "$work/tone.wav" || exit 1
+      afplay -v 0.3 "$work/tone.wav" &
+      player=$!
+      sleep 1
+      kill -0 "$player" || exit 1
+      "$BIN" capture 2 --pcm --out "$work/output.wav" || exit 1
+      "$BIN" spectrum --wav "$work/output.wav" --json | tail -1 | grep -E '"peakBand":26[,}]'
+    )
+    verify_tone
+    check "$?" "采集 1kHz 峰值段 26"
   fi
 fi
 

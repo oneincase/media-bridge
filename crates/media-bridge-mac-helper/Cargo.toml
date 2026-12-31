@@ -12,9 +12,7 @@ publish = false
 [lib]
 name = "media_bridge_mac_helper"
 path = "src/lib.rs"
-# cdylib：被 /usr/bin/perl 用 DynaLoader 加载的产物（build.rs 嵌入主二进制）；
-# rlib：让宿主 crate 能把它声明为 build-dependency —— cargo 据此保证 helper
-# 先于主 crate 的 build.rs 构建，cdylib 会出现在 target/<profile>/deps/。
+# 独立构建及交叉编译使用此目标。原生构建依赖使用相邻的 media-bridge-mac-helper-host。
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
